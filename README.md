@@ -1,17 +1,24 @@
 # rvflglm
 
-Interpretable nonlinear GLMs for insurance pricing: a **fixed random hidden layer** (Random Vector Functional Link) feeding a **penalised GLM head**, written in JAX, with exact autodiff explanations.
+Interpretable nonlinear GLMs: a **fixed random hidden layer** (Random Vector Functional Link) feeding a **penalised GLM head**, written in JAX, with exact autodiff explanations. Built with insurance pricing in mind, usable on any tabular regression or binary classification task.
 
 ```
 z(x) = standardised x          H(x) = tanh(z W + b)    # W, b random, frozen
-eta  = [z, H(x), 1] · beta     mu   = exp(eta)         # only beta is trained
+eta  = [z, H(x), 1] · beta     mu   = g⁻¹(eta)         # only beta is trained
 ```
 
-| Estimator | Family | Typical target | `sample_weight` |
+| Estimator | Family, link | Typical target | `sample_weight` |
 |---|---|---|---|
-| `RVFLPoissonRegressor` | Poisson | `ClaimNb / Exposure` | `Exposure` |
-| `RVFLGammaRegressor` | Gamma | `ClaimAmount / ClaimNb` (claimants) | `ClaimNb` |
-| `RVFLTweedieRegressor(power=1.5)` | Tweedie | `ClaimAmount / Exposure` | `Exposure` |
+| `RVFLGaussianRegressor` | Gaussian, identity | any real response (`score` = R²) | optional |
+| `RVFLPoissonRegressor` | Poisson, log | `ClaimNb / Exposure` | `Exposure` |
+| `RVFLGammaRegressor` | Gamma, log | `ClaimAmount / ClaimNb` (claimants) | `ClaimNb` |
+| `RVFLInverseGaussianRegressor` | Inverse Gaussian, log | heavy-tailed positive amounts | optional |
+| `RVFLTweedieRegressor(power=p)` | Tweedie (`p ≥ 1`), log | `ClaimAmount / Exposure` with `1 < p < 2` | `Exposure` |
+| `RVFLLogisticClassifier` | binomial, logit | binary labels of any type | optional |
+
+Every family is fitted through one formula: with link derivative `mu'(eta)` and variance function `V(mu)`, the score is `(mu - y) mu'(eta) / V(mu)` and the Fisher weight `mu'(eta)² / V(mu)`. A new family needs only its deviance, variance function and link (`rvflglm/families.py`).
+
+The classifier follows scikit-learn conventions: `classes_`, `predict_proba`, `predict` (labels) and `score` (accuracy). `d2_explained` gives McFadden's R² and `mean_deviance` twice the log loss; explanations are on the probability scale. Multiclass is not supported yet.
 
 `beta` is not a set of marginal effects: `eta` is linear in `beta` but nonlinear in `x`. Read effects through `summary`, `local_effects` and `integrated_gradients`, not through `coef_`.
 
@@ -49,11 +56,12 @@ Estimators are scikit-learn `BaseEstimator`s (`clone`, `Pipeline`, `GridSearchCV
 
 ## Fitting
 
-- **Solver.** The loss is convex in `beta`. The default `solver="newton"` runs Fisher scoring with a backtracking line search in float64 (rows processed in chunks), stopping when the max-abs gradient of the mean-scale objective is below `tol` (1e-6) — typically in 3–6 iterations. `solver="adam"` runs `n_steps` of Adam in float32 as a single compiled `lax.scan` for accelerators or very large data; its final gradient is checked and a `ConvergenceWarning` is raised above `tol`.
+- **Solver.** The loss is convex in `beta`. The default `solver="newton"` runs Fisher scoring with a backtracking line search in float64 (rows processed in chunks), stopping when the max-abs gradient of the mean-scale objective is below `tol` (1e-6) — in 3–6 iterations in the tests and benchmarks here. `solver="adam"` runs `n_steps` of Adam in float32 as a single compiled `lax.scan` for accelerators or very large data; its final gradient is checked and a `ConvergenceWarning` is raised above `tol`.
 - **Compilation.** Families are hashable by value and prediction functions are cached per architecture, so refits (grid searches, tuning loops) and repeated explanation calls reuse compiled programs.
 - **Penalty.** Weighted *mean* negative log-likelihood + `alpha * ||beta_without_bias||²`, so `alpha` does not depend on sample size (paper Eq. 4: `alpha_paper = alpha * sum(weights)`). With `scale_inputs=False`, the penalty on direct-link coefficients depends on each feature's units.
-- **Clipping.** Predictions and explanations clip `eta` to ±30 (float32 safety). `clipped_fraction_` reports how many training rows hit the bound, with a warning if any do; `predict_linear` returns the unclipped `eta`.
-- **Validation.** Hyperparameters, responses (finite, family support) and `sample_weight` (shape, finite, non-negative, positive sum) are checked in `fit`, `score` and `mean_deviance`.
+- **Clipping.** With log and logit links, predictions and explanations clip `eta` to ±30 (float32 safety). `clipped_fraction_` reports how many training rows hit the bound, with a warning if any do; `predict_linear` returns the unclipped `eta`.
+- **Validation.** Hyperparameters, responses (finite, family support) and `sample_weight` (shape, finite, non-negative, positive sum) are checked in `fit`, `score`, `d2_explained` and `mean_deviance`.
+- **Loss.** Every family minimises half the unit deviance, which equals the negative log-likelihood up to terms free of `mu`.
 
 ## Inference: what `summary` does and does not tell you
 
@@ -76,7 +84,7 @@ RVFLPoissonRegressor(feature_groups={"Region": ["Region_R24", "Region_R43", "Reg
 
 ## Sparse hidden layers
 
-The paper's RVFL mixes every input (one-hot dummies included) in every hidden unit, with small weights; on realistic portfolios it behaves like a plain GLM. Letting each unit see only 1–2 continuous factors, with wider weights, gives a random basis of univariate shapes and pairwise interactions: `hidden_inputs="continuous", max_inputs_per_unit=2, weight_scale=2.0`.
+The paper's RVFL mixes every input (one-hot dummies included) in every hidden unit, with small weights; on the simulated portfolios of the benchmark below it behaved like a plain GLM. Letting each unit see only 1–2 continuous factors, with wider weights, gives a random basis of univariate shapes and pairwise interactions: `hidden_inputs="continuous", max_inputs_per_unit=2, weight_scale=2.0`. These values were picked by hand and are hyperparameters to tune, not recommended defaults.
 
 ## Benchmark: how far from GLM-shaped must the data be?
 
@@ -91,14 +99,13 @@ The paper's RVFL mixes every input (one-hot dummies included) in every hidden un
 | | 0.5 | 63.9 ± 5.3 | 81.0 ± 6.2 | **83.0** ± 5.5 | 76.6 ± 4.7 | 63.0 ± 4.7 | **83.4** ± 4.3 |
 | | 1 | 28.7 ± 6.5 | 73.0 ± 4.2 | **79.1** ± 4.3 | **83.4** ± 2.6 | 29.2 ± 5.8 | **77.8** ± 4.5 |
 
-What this shows, on simulated data:
+How to read this table:
 
-- The paper's dense RVFL-GLM is indistinguishable from a plain GLM at every level.
-- The sparse RVFL-GLM is close to the best model everywhere, but does **not** beat an additive spline GLM (GAM): on frequency it trails by about 1 point at nonlinearity 1 (lower in 18 of 20 portfolios); on severity the two are within noise, except on a log-linear truth, where the sparse RVFL is 10 points better (splines overfit 12k heavy-tailed claims).
-- All GLM-type models are calibrated at portfolio level (predicted / observed within 0.3%); HGB under-predicts severity by 2.7%.
-- Fitting the sparse RVFL costs about 4 s per candidate on 96k policies, against well under 1 s for the spline GLM.
+- It comes from one simulator, designed by the author, and no real data.
+- Tuning budgets were unequal and small. HGB was tuned over 4 settings (learning rate × leaf count); both RVFL variants over 3 values of `alpha`, with `n_hidden`, `weight_scale` (fixed at 2 after inspecting one portfolio) and `max_inputs_per_unit` left fixed. The flexible models are therefore likely under-tuned relative to the GLM-type baselines, whose search spaces are small.
+- Scores are D²-based only; ranking (Gini) and calibration by risk band are not reported.
 
-The case for the RVFL-GLM is therefore not accuracy over a well-built GAM, but one model that is competitive without choosing knots or interactions by hand, with exact, discrete-aware, per-policy explanations. Real-data validation (freMTPL2, beMTPL97) remains to be done. Rerun with `python benchmarks/nonlinearity_sweep.py` then `python benchmarks/plot_sweep.py`.
+Within those limits: the paper's dense RVFL-GLM tracks the plain GLM; the sparse variant is close to the spline GLM on most cells, slightly behind on frequency at the highest nonlinearity and ahead on severity under a log-linear truth. A rerun with an equal GPopt budget per model, and with Gini and calibration metrics, is needed before drawing comparative conclusions. Rerun with `python benchmarks/nonlinearity_sweep.py` then `python benchmarks/plot_sweep.py`.
 
 ## Layout
 

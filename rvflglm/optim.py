@@ -7,7 +7,7 @@
 
 Both minimise the *sum-scale* objective
 
-    sum_i w_i loss(y_i, exp(z_i' beta)) + alpha * sum(w) * ||beta[:-1]||²
+    sum_i w_i loss(y_i, g^-1(z_i' beta)) + alpha * sum(w) * ||beta[:-1]||²
 
 (the last coefficient is the unpenalised bias), whose minimiser is the same
 as that of the mean-scale objective reported to users.
@@ -37,7 +37,8 @@ def glm_objective_pieces(design_matrix, coefficients, response, sample_weight, f
     penalty : float
         Sum-scale ridge strength ``alpha * sum(sample_weight)``.
     eta_bound : float
-        Linear predictor clipped to ``[-eta_bound, eta_bound]`` (overflow guard).
+        Linear predictor clipped to ``[-eta_bound, eta_bound]`` (overflow guard;
+        not applied with the identity link).
     with_curvature : bool, default=True
         Also return the Fisher information and the score outer-product matrix.
 
@@ -58,11 +59,12 @@ def glm_objective_pieces(design_matrix, coefficients, response, sample_weight, f
         rows = slice(start, start + ROW_CHUNK)
         design_chunk = np.asarray(design_matrix[rows], dtype=np.float64)
         linear_predictor = design_chunk @ coefficients
-        n_clipped += int(np.sum(np.abs(linear_predictor) > eta_bound))
-        mean_response = np.exp(np.clip(linear_predictor, -eta_bound, eta_bound))
+        bound = family.linear_predictor_bound(eta_bound)
+        n_clipped += int(np.sum(np.abs(linear_predictor) > bound))
+        linear_predictor = np.clip(linear_predictor, -bound, bound)
         weights, observed = sample_weight[rows], response[rows]
-        objective += float(weights @ family.negative_log_likelihood(observed, mean_response))
-        score, fisher_weight = family.score_and_fisher_weight(observed, mean_response)
+        objective += float(weights @ family.negative_log_likelihood(observed, family.inverse_link(linear_predictor)))
+        score, fisher_weight = family.score_and_fisher_weight(observed, linear_predictor)
         gradient += design_chunk.T @ (weights * score)
         if with_curvature:
             fisher_information += design_chunk.T @ ((weights * fisher_weight)[:, None] * design_chunk)
@@ -90,7 +92,7 @@ def newton_minimize(design_matrix, initial_coefficients, response, sample_weight
     penalty : float
         Sum-scale ridge strength ``alpha * sum(sample_weight)``.
     eta_bound : float, default=50
-        Overflow guard on the linear predictor (float64).
+        Overflow guard on the linear predictor (float64; log and logit links).
     tol : float, default=1e-6
         Stop when the max-abs gradient of the *mean-scale* objective
         (gradient / sum(weights)) is below ``tol``.

@@ -1,7 +1,34 @@
-"""Concrete RVFL-GLM heads for frequency, severity and pure-premium pricing."""
+"""Concrete RVFL-GLM heads: regression (Gaussian, Poisson, Gamma, Inverse
+Gaussian, Tweedie) and binary classification (logistic).
 
-from .base import RVFLGLMRegressor
-from .families import gamma_family, poisson_family, tweedie_family
+All share the parameters of :class:`~rvflglm.base.RVFLGLMBase`.
+"""
+
+from .base import RVFLGLMClassifier, RVFLGLMRegressor
+from .families import (
+    binomial_family,
+    gamma_family,
+    gaussian_family,
+    inverse_gaussian_family,
+    poisson_family,
+    tweedie_family,
+)
+
+
+class RVFLGaussianRegressor(RVFLGLMRegressor):
+    """Gaussian RVFL-GLM (identity link): penalised least squares on random features.
+
+    Any real-valued response. ``score`` is the usual R² (the Gaussian D²), and
+    the Newton solver converges in one step.
+
+    Parameters
+    ----------
+    See :class:`~rvflglm.base.RVFLGLMBase`.
+    """
+
+    def _family(self):
+        return gaussian_family()
+
 
 
 class RVFLPoissonRegressor(RVFLGLMRegressor):
@@ -13,7 +40,7 @@ class RVFLPoissonRegressor(RVFLGLMRegressor):
 
     Parameters
     ----------
-    See :class:`~rvflglm.base.RVFLGLMRegressor`.
+    See :class:`~rvflglm.base.RVFLGLMBase`.
 
     Examples
     --------
@@ -34,25 +61,59 @@ class RVFLGammaRegressor(RVFLGLMRegressor):
 
     Parameters
     ----------
-    See :class:`~rvflglm.base.RVFLGLMRegressor`.
+    See :class:`~rvflglm.base.RVFLGLMBase`.
     """
 
     def _family(self):
         return gamma_family()
 
 
-class RVFLTweedieRegressor(RVFLGLMRegressor):
-    """Tweedie (compound Poisson–Gamma) RVFL-GLM for loss cost / pure premium.
+class RVFLInverseGaussianRegressor(RVFLGLMRegressor):
+    """Inverse Gaussian RVFL-GLM (log link), ``V(mu) = mu^3``.
 
-    Fit on ``ClaimAmount / Exposure`` with ``sample_weight=Exposure``; zeros
-    are allowed, so frequency and severity are modelled jointly.
+    For strictly positive, heavy-tailed responses (e.g. large-claim
+    severities), whose variance grows faster than under the Gamma family.
+
+    Parameters
+    ----------
+    See :class:`~rvflglm.base.RVFLGLMBase`.
+    """
+
+    def _family(self):
+        return inverse_gaussian_family()
+
+
+class RVFLLogisticClassifier(RVFLGLMClassifier):
+    """Logistic RVFL-GLM (binomial family, logit link) for binary classification.
+
+    ``predict_proba`` returns calibrated-by-likelihood probabilities, ``score``
+    is accuracy; use ``d2_explained`` (McFadden's R²) or ``mean_deviance``
+    (twice the log loss) for probabilistic evaluation. Local effects and
+    Integrated Gradients are on the probability scale.
+
+    Parameters
+    ----------
+    See :class:`~rvflglm.base.RVFLGLMBase`.
+    """
+
+    def _family(self):
+        return binomial_family()
+
+
+class RVFLTweedieRegressor(RVFLGLMRegressor):
+    """Tweedie RVFL-GLM (log link), ``V(mu) = mu^power``.
+
+    With ``1 < power < 2`` (compound Poisson–Gamma), fit loss cost
+    ``ClaimAmount / Exposure`` with ``sample_weight=Exposure``: zeros are
+    allowed, so frequency and severity are modelled jointly. ``power >= 2``
+    requires a strictly positive response.
 
     Parameters
     ----------
     power : float, default=1.5
-        Tweedie variance power, in (1, 2).
+        Tweedie variance power, ``>= 1`` (1 Poisson, 2 Gamma, 3 Inverse Gaussian).
     **kwargs
-        Any parameter of :class:`~rvflglm.base.RVFLGLMRegressor`.
+        Any parameter of :class:`~rvflglm.base.RVFLGLMBase`.
     """
 
     def __init__(

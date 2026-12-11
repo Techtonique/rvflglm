@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rvflglm"
-version = "0.2.0"
+version = "0.3.0"
 description = "Interpretable nonlinear GLMs via Random Vector Functional Links, in JAX, with exact gradient-based explanations"
 readme = "README.md"
 requires-python = ">=3.10"

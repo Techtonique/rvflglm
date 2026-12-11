@@ -1,11 +1,11 @@
 """Base RVFL-GLM estimator: a fixed random hidden layer feeding a GLM head.
 
-Model (log link)::
+Model (link ``g``, inverse ``g^-1``)::
 
     z(x)   = (x - input_mean) / input_scale                     # optional scaling
     H(x)   = activation(z(x) @ hidden_weights + hidden_biases)  # fixed, random
     Z(x)   = [z(x), H(x), 1]                                    # direct link + bias
-    eta(x) = Z(x) @ coefficients,   mu(x) = exp(eta(x))
+    eta(x) = Z(x) @ coefficients,   mu(x) = g^-1(eta(x))
 
 Only ``coefficients`` are trained, by L2-penalised maximum likelihood (bias
 unpenalised). The problem is convex: the default solver is Fisher scoring in
@@ -19,7 +19,7 @@ from functools import lru_cache, partial
 import jax
 import jax.numpy as jnp
 import numpy as np
-from sklearn.base import BaseEstimator, RegressorMixin
+from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.utils.validation import _check_sample_weight, check_is_fitted, validate_data
 
@@ -41,8 +41,8 @@ ACTIVATIONS = {
     "gelu": jax.nn.gelu,
     "sin": jnp.sin,
 }
-LINEAR_PREDICTOR_BOUND = 30.0  # float32 guard used at prediction / explanation time
-SOLVER_LINEAR_PREDICTOR_BOUND = 50.0  # float64 overflow guard inside the Newton solver
+LINEAR_PREDICTOR_BOUND = 30.0  # float32 guard on eta at prediction / explanation time (log, logit links)
+SOLVER_LINEAR_PREDICTOR_BOUND = 50.0  # float64 overflow guard inside the Newton solver (log, logit links)
 
 
 def _design_matrix(input_matrix, network, activation_name, direct_link):
@@ -59,12 +59,14 @@ _design_matrix_jit = jax.jit(_design_matrix, static_argnames=("activation_name",
 
 
 @lru_cache(maxsize=None)
-def _row_mean_function(activation_name, direct_link):
-    """One ``(parameters, row) -> mu`` function per architecture, so explanation
-    programs compile once per architecture, not once per call."""
+def _row_mean_function(activation_name, direct_link, family):
+    """One ``(parameters, row) -> mu`` function per (architecture, family), so
+    explanation programs compile once per configuration, not once per call."""
+    bound = family.linear_predictor_bound(LINEAR_PREDICTOR_BOUND)
+
     def row_mean(parameters, row):
         linear_predictor = _design_matrix(row, parameters["network"], activation_name, direct_link) @ parameters["coefficients"]
-        return jnp.exp(jnp.clip(linear_predictor, -LINEAR_PREDICTOR_BOUND, LINEAR_PREDICTOR_BOUND))
+        return family.inverse_link(jnp.clip(linear_predictor, -bound, bound))
     return row_mean
 
 
@@ -72,19 +74,21 @@ def _row_mean_function(activation_name, direct_link):
 def _adam_fit(initial_coefficients, design_matrix, response, sample_weight, alpha, learning_rate, family, n_steps):
     """Adam on the mean-scale objective; compiled once per (family, n_steps, shapes)."""
     def objective(coefficients):
-        mean_response = jnp.exp(jnp.clip(design_matrix @ coefficients, -LINEAR_PREDICTOR_BOUND, LINEAR_PREDICTOR_BOUND))
+        bound = family.linear_predictor_bound(LINEAR_PREDICTOR_BOUND)
+        mean_response = family.inverse_link(jnp.clip(design_matrix @ coefficients, -bound, bound))
         data_fit = jnp.sum(sample_weight * family.negative_log_likelihood(response, mean_response))
         return data_fit / jnp.sum(sample_weight) + alpha * jnp.sum(coefficients[:-1] ** 2)
     return adam_minimize(objective, initial_coefficients, n_steps, learning_rate)
 
 
-class RVFLGLMRegressor(BaseEstimator, RegressorMixin):
-    """Random Vector Functional Link generalized linear model (log link).
+class RVFLGLMBase(BaseEstimator):
+    """Random Vector Functional Link generalized linear model (shared machinery).
 
     Subclasses choose the exponential-family head by implementing
-    :meth:`_family`. Use :class:`~rvflglm.RVFLPoissonRegressor`,
-    :class:`~rvflglm.RVFLGammaRegressor` or
-    :class:`~rvflglm.RVFLTweedieRegressor` directly.
+    :meth:`_family`. Use the concrete estimators: :class:`~rvflglm.RVFLGaussianRegressor`,
+    :class:`~rvflglm.RVFLPoissonRegressor`, :class:`~rvflglm.RVFLGammaRegressor`,
+    :class:`~rvflglm.RVFLInverseGaussianRegressor`, :class:`~rvflglm.RVFLTweedieRegressor`
+    or :class:`~rvflglm.RVFLLogisticClassifier`.
 
     Parameters
     ----------
@@ -270,7 +274,7 @@ class RVFLGLMRegressor(BaseEstimator, RegressorMixin):
 
         Returns
         -------
-        self : RVFLGLMRegressor
+        self
         """
         self._validate_hyperparameters()
         family = self._family()
@@ -300,7 +304,7 @@ class RVFLGLMRegressor(BaseEstimator, RegressorMixin):
         design_matrix = np.asarray(self._design(input_matrix))  # float32, host memory
         total_weight = sample_weight.sum()
         initial_coefficients = np.zeros(design_matrix.shape[1])
-        initial_coefficients[-1] = np.log(np.average(response, weights=sample_weight) + 1e-12)  # null model
+        initial_coefficients[-1] = family.initial_linear_predictor(response, sample_weight)  # null model
         sum_scale_penalty = self.alpha * total_weight
 
         if self.solver == "newton":
@@ -332,7 +336,8 @@ class RVFLGLMRegressor(BaseEstimator, RegressorMixin):
                 f" after {self.n_iter_} {'iterations' if self.solver == 'newton' else 'Adam steps'}). "
                 + ("Increase max_iter or alpha." if self.solver == "newton"
                    else "Use solver='newton', or increase n_steps."), ConvergenceWarning)
-        self.clipped_fraction_ = float(np.mean(np.abs(design_matrix @ coefficients) > LINEAR_PREDICTOR_BOUND))
+        self.clipped_fraction_ = float(np.mean(
+            np.abs(design_matrix @ coefficients) > family.linear_predictor_bound(LINEAR_PREDICTOR_BOUND)))
         if self.clipped_fraction_ > 0:
             warnings.warn(f"{self.clipped_fraction_:.2%} of training rows have |eta| > {LINEAR_PREDICTOR_BOUND:g}; "
                           "their predictions and explanations are clipped. Consider a larger alpha.", RuntimeWarning)
@@ -382,7 +387,7 @@ class RVFLGLMRegressor(BaseEstimator, RegressorMixin):
     # Prediction and GLM diagnostics
     # ------------------------------------------------------------------ #
     def predict_linear(self, X):
-        """Linear predictor ``eta(x) = log mu(x)``, *unclipped*, float64.
+        """Linear predictor ``eta(x) = g(mu(x))``, *unclipped*, float64.
 
         Parameters
         ----------
@@ -394,21 +399,16 @@ class RVFLGLMRegressor(BaseEstimator, RegressorMixin):
         """
         return np.asarray(self._design(self._validated_inputs(X)), dtype=np.float64) @ self.coefficients_
 
-    def predict(self, X):
-        """Expected response ``mu(x) = exp(eta(x))``, float64.
+    def _predict_mean(self, X):
+        """Expected response ``mu(x) = g^-1(eta(x))``, float64 (eta clipped to ±30
+        for log and logit links, as in the explanations)."""
+        family = self._family()
+        bound = family.linear_predictor_bound(LINEAR_PREDICTOR_BOUND)
+        return family.inverse_link(np.clip(self.predict_linear(X), -bound, bound))
 
-        ``eta`` is clipped to ±30 (as in the explanations); ``clipped_fraction_``
-        reports how often this binds on the training data.
-
-        Parameters
-        ----------
-        X : array-like of shape (n_samples, n_features)
-
-        Returns
-        -------
-        np.ndarray of shape (n_samples,)
-        """
-        return np.exp(np.clip(self.predict_linear(X), -LINEAR_PREDICTOR_BOUND, LINEAR_PREDICTOR_BOUND))
+    def _response_for_scoring(self, y):
+        """Map ``y`` to the numeric response the family models (labels -> 0/1 in classifiers)."""
+        return np.asarray(y, dtype=np.float64)
 
     def mean_deviance(self, X, y, sample_weight=None):
         """Weighted mean unit deviance on ``(X, y)``.
@@ -423,17 +423,16 @@ class RVFLGLMRegressor(BaseEstimator, RegressorMixin):
         -------
         float
         """
-        response = np.asarray(y, dtype=np.float64)
+        response = self._response_for_scoring(y)
         self._family().check_response(response)
         weights = self._validated_weights(sample_weight, response[:, None])
-        return float(np.average(self._family().unit_deviance(response, self.predict(X)), weights=weights))
+        return float(np.average(self._family().unit_deviance(response, self._predict_mean(X)), weights=weights))
 
-    def score(self, X, y, sample_weight=None):
-        """Deviance pseudo-R², ``D² = 1 - D_model / D_null`` (not the usual R²).
+    def d2_explained(self, X, y, sample_weight=None):
+        """Deviance pseudo-R², ``D² = 1 - D_model / D_null``.
 
-        The null model predicts the weighted mean of ``y``. To have
-        ``GridSearchCV`` pass exposure to this method, enable scikit-learn
-        metadata routing and call ``set_score_request(sample_weight=True)``.
+        The null model predicts the weighted mean of ``y``. For the Gaussian
+        family this is the usual R²; for the binomial family, McFadden's R².
 
         Parameters
         ----------
@@ -445,21 +444,19 @@ class RVFLGLMRegressor(BaseEstimator, RegressorMixin):
         -------
         float
         """
-        response = np.asarray(y, dtype=np.float64)
+        response = self._response_for_scoring(y)
         self._family().check_response(response)
         weights = self._validated_weights(sample_weight, response[:, None])
         null_prediction = np.full_like(response, np.average(response, weights=weights))
         null_deviance = np.average(self._family().unit_deviance(response, null_prediction), weights=weights)
-        return 1.0 - self.mean_deviance(X, response, weights) / null_deviance
-
-    d2_explained = score
+        return 1.0 - self.mean_deviance(X, y, weights) / null_deviance
 
     # ------------------------------------------------------------------ #
     # Exact interpretability
     # ------------------------------------------------------------------ #
     def _explainer(self):
         """``(prediction_function, parameters)`` for :mod:`rvflglm.explain`."""
-        return (_row_mean_function(self.activation, self.direct_link),
+        return (_row_mean_function(self.activation, self.direct_link, self._family()),
                 {"network": self.network_, "coefficients": jnp.asarray(self.coefficients_, jnp.float32)})
 
     def _effect_plan(self, feature_names=None):
@@ -596,7 +593,7 @@ class RVFLGLMRegressor(BaseEstimator, RegressorMixin):
         labels = list(names[order[:top_k]]) + (["other features"] if len(order) > top_k else [])
         contributions = list(attributions[order[:top_k]]) + (
             [attributions[order[top_k:]].sum()] if len(order) > top_k else [])
-        baseline_prediction = float(self.predict(np.atleast_2d(self.baseline_ if baseline is None else baseline))[0])
+        baseline_prediction = float(self._predict_mean(np.atleast_2d(self.baseline_ if baseline is None else baseline))[0])
         running_totals = baseline_prediction + np.concatenate([[0.0], np.cumsum(contributions)])
 
         ax = ax or plt.subplots(figsize=(7, 0.35 * len(labels) + 1.5))[1]
@@ -668,3 +665,93 @@ class RVFLGLMRegressor(BaseEstimator, RegressorMixin):
 def _effect_label(effects_table, column):
     reference = effects_table["references"][column]
     return f"{effects_table['names'][column]}  [{'per +1 sd' if reference is None else f'vs {reference}'}]"
+
+
+class RVFLGLMRegressor(RegressorMixin, RVFLGLMBase):
+    """RVFL-GLM regressor: ``predict`` returns ``mu(x)`` and ``score`` the deviance D².
+
+    To have ``GridSearchCV`` pass weights (e.g. exposure) to ``score``, enable
+    scikit-learn metadata routing and call ``set_score_request(sample_weight=True)``.
+    """
+
+    def predict(self, X):
+        """Expected response ``mu(x)``, float64.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+
+        Returns
+        -------
+        np.ndarray of shape (n_samples,)
+        """
+        return self._predict_mean(X)
+
+    def score(self, X, y, sample_weight=None):
+        """Deviance D² (the usual R² for the Gaussian family); see :meth:`d2_explained`."""
+        return self.d2_explained(X, y, sample_weight)
+
+
+class RVFLGLMClassifier(ClassifierMixin, RVFLGLMBase):
+    """RVFL-GLM binary classifier: ``mu(x) = P(y = classes_[1] | x)``.
+
+    ``score`` is accuracy (scikit-learn convention); ``d2_explained`` gives
+    McFadden's R² and ``mean_deviance`` twice the mean log loss.
+    """
+
+    def fit(self, X, y, sample_weight=None):
+        """Fit on binary labels of any type.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+        y : array-like of shape (n_samples,)
+            Two distinct class labels.
+        sample_weight : array-like of shape (n_samples,), optional
+
+        Returns
+        -------
+        self
+        """
+        from sklearn.preprocessing import LabelEncoder
+        from sklearn.utils.multiclass import check_classification_targets
+
+        check_classification_targets(y)
+        label_encoder = LabelEncoder().fit(y)
+        if len(label_encoder.classes_) != 2:
+            raise ValueError(f"{type(self).__name__} is binary; got {len(label_encoder.classes_)} classes.")
+        self.classes_ = label_encoder.classes_
+        return super().fit(X, label_encoder.transform(y).astype(np.float64), sample_weight)
+
+    def _response_for_scoring(self, y):
+        y = np.asarray(y)
+        if not np.all(np.isin(y, self.classes_)):
+            raise ValueError("y contains labels not seen during fit.")
+        return (y == self.classes_[1]).astype(np.float64)
+
+    def predict_proba(self, X):
+        """Class probabilities, columns ordered as ``classes_``.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+
+        Returns
+        -------
+        np.ndarray of shape (n_samples, 2)
+        """
+        positive_probability = self._predict_mean(X)
+        return np.column_stack([1.0 - positive_probability, positive_probability])
+
+    def predict(self, X):
+        """Most probable class label (threshold 0.5).
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+
+        Returns
+        -------
+        np.ndarray of shape (n_samples,)
+        """
+        return self.classes_[(self._predict_mean(X) > 0.5).astype(int)]

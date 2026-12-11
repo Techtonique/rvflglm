@@ -203,3 +203,85 @@ def test_plots_run():
     assert len(model.plot_sensitivity_distribution(INPUTS[:300], top_k=3).get_yticklabels()) == 3
     model.plot_importance(INPUTS[:300], top_k=3)
     model.plot_waterfall(INPUTS[0])
+
+
+# ---------------------------------------------------------------------- #
+# Families and new estimators
+# ---------------------------------------------------------------------- #
+from sklearn.base import is_classifier, is_regressor  # noqa: E402
+from sklearn.metrics import accuracy_score, log_loss, r2_score  # noqa: E402
+
+from rvflglm import (  # noqa: E402
+    RVFLGaussianRegressor,
+    RVFLInverseGaussianRegressor,
+    RVFLLogisticClassifier,
+    binomial_family,
+    gamma_family,
+    gaussian_family,
+    inverse_gaussian_family,
+    poisson_family,
+    tweedie_family,
+)
+
+FAMILY_CASES = [  # family, responses in its support, linear predictors
+    (gaussian_family(), np.array([-2.0, 0.0, 3.5]), np.array([-1.0, 0.2, 2.0])),
+    (poisson_family(), np.array([0.0, 1.0, 4.0]), np.array([-1.0, 0.2, 1.5])),
+    (gamma_family(), np.array([0.5, 1.0, 4.0]), np.array([-1.0, 0.2, 1.5])),
+    (inverse_gaussian_family(), np.array([0.5, 1.0, 4.0]), np.array([-1.0, 0.2, 1.5])),
+    (tweedie_family(1.5), np.array([0.0, 1.0, 4.0]), np.array([-1.0, 0.2, 1.5])),
+    (tweedie_family(2.5), np.array([0.5, 1.0, 4.0]), np.array([-1.0, 0.2, 1.5])),
+    (binomial_family(), np.array([0.0, 1.0, 0.3]), np.array([-1.0, 0.2, 1.5])),
+]
+
+
+@pytest.mark.parametrize("family, response, linear_predictor", FAMILY_CASES, ids=lambda case: getattr(case, "name", ""))
+def test_family_score_matches_numerical_derivative_and_deviance_is_valid(family, response, linear_predictor):
+    step = 1e-6
+    loss = lambda eta: family.negative_log_likelihood(response, family.inverse_link(eta))
+    numerical_score = (loss(linear_predictor + step) - loss(linear_predictor - step)) / (2 * step)
+    score, fisher_weight = family.score_and_fisher_weight(response, linear_predictor)
+    np.testing.assert_allclose(score, numerical_score, rtol=1e-5, atol=1e-8)
+    assert np.all(fisher_weight > 0)
+    mean = family.inverse_link(linear_predictor)
+    assert np.all(family.unit_deviance(response, mean) >= -1e-12)
+    np.testing.assert_allclose(family.unit_deviance(mean, mean), 0.0, atol=1e-10)
+    np.testing.assert_allclose(family.link_function(mean), linear_predictor, atol=1e-10)
+
+
+def test_tweedie_power_maps_to_named_families_and_is_validated():
+    assert tweedie_family(1.0) == poisson_family() and tweedie_family(3.0) == inverse_gaussian_family()
+    with pytest.raises(ValueError):
+        tweedie_family(0.5)
+
+
+def test_gaussian_regressor_score_is_r2():
+    response = np.sin(INPUTS[:, 0]) + 0.5 * INPUTS[:, 1] + rng.normal(0, 0.5, N_SAMPLES)
+    model = RVFLGaussianRegressor(**FAST).fit(INPUTS, response)
+    assert is_regressor(model) and model.converged_ and model.n_iter_ <= 2
+    assert model.score(INPUTS, response) == pytest.approx(r2_score(response, model.predict(INPUTS)), rel=1e-9)
+    assert model.score(INPUTS, response) > 0.5
+
+
+def test_logistic_classifier_with_string_labels():
+    probability = 1 / (1 + np.exp(-(1.5 * np.sin(INPUTS[:, 0]) + INPUTS[:, 1])))
+    labels = np.where(rng.uniform(size=N_SAMPLES) < probability, "claim", "no claim")
+    model = RVFLLogisticClassifier(**FAST).fit(INPUTS, labels)
+    assert is_classifier(model) and model.converged_ and list(model.classes_) == ["claim", "no claim"]
+    probabilities = model.predict_proba(INPUTS)
+    np.testing.assert_allclose(probabilities.sum(axis=1), 1.0)
+    assert set(model.predict(INPUTS)) <= {"claim", "no claim"}
+    assert model.score(INPUTS, labels) == pytest.approx(accuracy_score(labels, model.predict(INPUTS)))
+    assert model.mean_deviance(INPUTS, labels) == pytest.approx(2 * log_loss(labels, probabilities), rel=1e-6)
+    assert model.d2_explained(INPUTS, labels) > 0.05
+    assert model.local_effects(INPUTS[:20])["effects"].shape == (20, N_FEATURES)
+    with pytest.raises(ValueError):
+        RVFLLogisticClassifier(**FAST).fit(INPUTS, rng.integers(0, 3, N_SAMPLES))
+    with pytest.raises(ValueError):
+        model.d2_explained(INPUTS[:3], ["claim", "unknown", "claim"])
+
+
+def test_positive_heavy_tailed_families_fit():
+    severities = rng.wald(mean=np.exp(0.3 * INPUTS[:, 0]), scale=2.0)
+    for model in (RVFLInverseGaussianRegressor(**FAST), RVFLTweedieRegressor(power=2.5, **FAST)):
+        model.fit(INPUTS, severities)
+        assert model.converged_ and model.score(INPUTS, severities) > 0

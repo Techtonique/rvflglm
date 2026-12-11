@@ -1,11 +1,11 @@
 """rvflglm — interpretable nonlinear GLMs via Random Vector Functional Links, in JAX.
 
-A fixed random hidden layer feeds a penalised GLM head (Poisson, Gamma,
-Tweedie). Everything is differentiable end-to-end, so explanations
+A fixed random hidden layer feeds a penalised GLM head (Gaussian, Poisson,
+Gamma, Inverse Gaussian, Tweedie, binomial). Everything is differentiable end-to-end, so explanations
 (sensitivities, Integrated Gradients) are exact autodiff computations.
 """
 
-from .base import RVFLGLMRegressor
+from .base import RVFLGLMBase, RVFLGLMClassifier, RVFLGLMRegressor
 from .explain import (
     EffectPlan,
     build_effect_plan,
@@ -16,17 +16,33 @@ from .explain import (
     resolve_feature_groups,
     summarize_effects,
 )
-from .families import Family, gamma_family, poisson_family, tweedie_family
+from .families import (
+    Family,
+    binomial_family,
+    gamma_family,
+    gaussian_family,
+    inverse_gaussian_family,
+    poisson_family,
+    tweedie_family,
+)
 from .glms import (
     RVFLGammaRegressor,
+    RVFLGaussianRegressor,
+    RVFLInverseGaussianRegressor,
+    RVFLLogisticClassifier,
     RVFLPoissonRegressor,
     RVFLTweedieRegressor,
     combined_pure_premium,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = [
+    "RVFLGLMBase",
     "RVFLGLMRegressor",
+    "RVFLGLMClassifier",
+    "RVFLGaussianRegressor",
+    "RVFLInverseGaussianRegressor",
+    "RVFLLogisticClassifier",
     "RVFLPoissonRegressor",
     "RVFLGammaRegressor",
     "RVFLTweedieRegressor",
@@ -34,6 +50,9 @@ __all__ = [
     "Family",
     "poisson_family",
     "gamma_family",
+    "gaussian_family",
+    "inverse_gaussian_family",
+    "binomial_family",
     "tweedie_family",
     "pointwise_sensitivities",
     "summarize_effects",
