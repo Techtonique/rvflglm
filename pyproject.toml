@@ -4,19 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rvflglm"
-version = "0.1.0"
+version = "0.2.0"
 description = "Interpretable nonlinear GLMs via Random Vector Functional Links, in JAX, with exact gradient-based explanations"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "BSD-3-Clause" }
+license = { file = "LICENSE" }
 authors = [{ name = "T. Moudiki" }]
 keywords = ["glm", "rvfl", "jax", "actuarial", "insurance pricing", "interpretability"]
-dependencies = ["jax>=0.4.30", "numpy", "scipy", "scikit-learn>=1.6"]
+dependencies = ["jax>=0.4.30", "numpy", "scipy", "scikit-learn>=1.6", "pandas"]
 
 [project.optional-dependencies]
 plot = ["matplotlib"]
-examples = ["matplotlib", "pandas"]
-test = ["pytest"]
+examples = ["matplotlib"]
+benchmarks = ["matplotlib", "GPopt"]
+test = ["pytest", "matplotlib"]
 
 [project.urls]
 Homepage = "https://github.com/Techtonique"

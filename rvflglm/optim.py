@@ -1,60 +1,177 @@
-"""Adam optimiser compiled as a single ``jax.lax.scan`` program.
+"""Solvers for the penalised GLM head (the loss is convex in the coefficients).
 
-The whole optimisation loop (gradient, moment updates, parameter update) is
-traced once and runs on whichever device JAX finds (CPU, GPU or TPU) without
-any Python-level dispatch per step.
+- :func:`newton_minimize`: Fisher scoring (IRLS) with backtracking line search,
+  in float64 NumPy. Exact to ``tol``; the default.
+- :func:`adam_minimize`: Adam as a single ``jax.lax.scan``, for very large data
+  or accelerators. Call it from inside a jitted function.
+
+Both minimise the *sum-scale* objective
+
+    sum_i w_i loss(y_i, exp(z_i' beta)) + alpha * sum(w) * ||beta[:-1]||²
+
+(the last coefficient is the unpenalised bias), whose minimiser is the same
+as that of the mean-scale objective reported to users.
 """
 
-from functools import partial
-
+import numpy as np
 import jax
 import jax.numpy as jnp
 
+ROW_CHUNK = 65_536  # rows converted to float64 at a time (bounds memory)
 
-@partial(jax.jit, static_argnames=("objective", "n_steps"))
-def adam_minimize(
-    objective,
-    initial_parameters,
-    objective_arguments=(),
-    n_steps=1500,
-    learning_rate=0.05,
-    beta_first_moment=0.9,
-    beta_second_moment=0.999,
-    epsilon=1e-8,
-):
-    """Minimise a differentiable scalar objective with Adam.
+
+def glm_objective_pieces(design_matrix, coefficients, response, sample_weight, family, penalty,
+                         eta_bound, with_curvature=True):
+    """Objective, gradient and Fisher information of the penalised GLM, in float64.
+
+    Rows are processed in chunks so a float32 design matrix is never copied
+    to float64 as a whole.
+
+    Parameters
+    ----------
+    design_matrix : np.ndarray of shape (n_samples, n_coefficients)
+        Design matrix ``Z`` (any float dtype); last column is the bias.
+    coefficients : np.ndarray of shape (n_coefficients,)
+    response, sample_weight : np.ndarray of shape (n_samples,)
+    family : Family
+    penalty : float
+        Sum-scale ridge strength ``alpha * sum(sample_weight)``.
+    eta_bound : float
+        Linear predictor clipped to ``[-eta_bound, eta_bound]`` (overflow guard).
+    with_curvature : bool, default=True
+        Also return the Fisher information and the score outer-product matrix.
+
+    Returns
+    -------
+    dict
+        ``objective``, ``gradient``, ``clipped_fraction``, and when requested
+        ``fisher_information`` (penalty included) and ``score_outer_product``.
+    """
+    n_coefficients = len(coefficients)
+    penalty_mask = np.ones(n_coefficients)
+    penalty_mask[-1] = 0.0
+    objective, n_clipped = 0.0, 0
+    gradient = np.zeros(n_coefficients)
+    fisher_information = np.zeros((n_coefficients, n_coefficients)) if with_curvature else None
+    score_outer_product = np.zeros((n_coefficients, n_coefficients)) if with_curvature else None
+    for start in range(0, len(response), ROW_CHUNK):
+        rows = slice(start, start + ROW_CHUNK)
+        design_chunk = np.asarray(design_matrix[rows], dtype=np.float64)
+        linear_predictor = design_chunk @ coefficients
+        n_clipped += int(np.sum(np.abs(linear_predictor) > eta_bound))
+        mean_response = np.exp(np.clip(linear_predictor, -eta_bound, eta_bound))
+        weights, observed = sample_weight[rows], response[rows]
+        objective += float(weights @ family.negative_log_likelihood(observed, mean_response))
+        score, fisher_weight = family.score_and_fisher_weight(observed, mean_response)
+        gradient += design_chunk.T @ (weights * score)
+        if with_curvature:
+            fisher_information += design_chunk.T @ ((weights * fisher_weight)[:, None] * design_chunk)
+            weighted_scores = design_chunk * (weights * score)[:, None]
+            score_outer_product += weighted_scores.T @ weighted_scores
+    objective += penalty * float(np.sum(penalty_mask * coefficients**2))
+    gradient += 2.0 * penalty * penalty_mask * coefficients
+    pieces = {"objective": objective, "gradient": gradient, "clipped_fraction": n_clipped / len(response)}
+    if with_curvature:
+        pieces["fisher_information"] = fisher_information + 2.0 * penalty * np.diag(penalty_mask)
+        pieces["score_outer_product"] = score_outer_product
+    return pieces
+
+
+def newton_minimize(design_matrix, initial_coefficients, response, sample_weight, family, penalty,
+                    eta_bound=50.0, tol=1e-6, max_iter=100):
+    """Fisher scoring with Armijo backtracking for the penalised GLM.
+
+    Parameters
+    ----------
+    design_matrix : np.ndarray of shape (n_samples, n_coefficients)
+    initial_coefficients : np.ndarray of shape (n_coefficients,)
+    response, sample_weight : np.ndarray of shape (n_samples,)
+    family : Family
+    penalty : float
+        Sum-scale ridge strength ``alpha * sum(sample_weight)``.
+    eta_bound : float, default=50
+        Overflow guard on the linear predictor (float64).
+    tol : float, default=1e-6
+        Stop when the max-abs gradient of the *mean-scale* objective
+        (gradient / sum(weights)) is below ``tol``.
+    max_iter : int, default=100
+        Maximum Newton iterations.
+
+    Returns
+    -------
+    dict
+        ``coefficients``, ``objective_history`` (sum scale, one value per
+        iterate including the last), ``n_iter``, ``converged``,
+        ``gradient_norm`` (mean scale), ``clipped_fraction``,
+        ``fisher_information`` and ``score_outer_product`` at the solution.
+    """
+    total_weight = float(np.sum(sample_weight))
+    coefficients = np.asarray(initial_coefficients, dtype=np.float64).copy()
+    pieces = glm_objective_pieces(design_matrix, coefficients, response, sample_weight, family, penalty, eta_bound)
+    objective_history, converged, n_iter = [pieces["objective"]], False, 0
+    for n_iter in range(1, max_iter + 1):
+        if np.max(np.abs(pieces["gradient"])) / total_weight < tol:
+            converged, n_iter = True, n_iter - 1
+            break
+        try:
+            newton_step = np.linalg.solve(pieces["fisher_information"], pieces["gradient"])
+        except np.linalg.LinAlgError:
+            newton_step = np.linalg.lstsq(pieces["fisher_information"], pieces["gradient"], rcond=None)[0]
+        directional_derivative = float(pieces["gradient"] @ newton_step)
+        step_size = 1.0
+        while step_size > 1e-10:
+            candidate = coefficients - step_size * newton_step
+            candidate_objective = glm_objective_pieces(
+                design_matrix, candidate, response, sample_weight, family, penalty, eta_bound,
+                with_curvature=False)["objective"]
+            if np.isfinite(candidate_objective) and (
+                    candidate_objective <= pieces["objective"] - 1e-4 * step_size * directional_derivative):
+                break
+            step_size /= 2.0
+        else:  # no decrease possible at float64 precision: we are at the optimum
+            converged = np.max(np.abs(pieces["gradient"])) / total_weight < 1e3 * tol
+            break
+        coefficients = candidate
+        pieces = glm_objective_pieces(design_matrix, coefficients, response, sample_weight, family, penalty, eta_bound)
+        objective_history.append(pieces["objective"])
+    else:
+        converged = np.max(np.abs(pieces["gradient"])) / total_weight < tol
+    return {
+        "coefficients": coefficients,
+        "objective_history": np.asarray(objective_history),
+        "n_iter": n_iter,
+        "converged": bool(converged),
+        "gradient_norm": float(np.max(np.abs(pieces["gradient"])) / total_weight),
+        "clipped_fraction": pieces["clipped_fraction"],
+        "fisher_information": pieces["fisher_information"],
+        "score_outer_product": pieces["score_outer_product"],
+    }
+
+
+def adam_minimize(objective, initial_parameters, n_steps=1500, learning_rate=0.05,
+                  beta_first_moment=0.9, beta_second_moment=0.999, epsilon=1e-8):
+    """Minimise a scalar JAX objective with Adam, as one ``jax.lax.scan``.
+
+    Not jitted itself: call it from a jitted function whose static arguments
+    identify the objective, so the program compiles once per configuration.
 
     Parameters
     ----------
     objective : callable
-        Pure JAX function ``(parameters, *objective_arguments) -> scalar``.
-        It is a static argument of the compiled program, so data must be
-        passed through ``objective_arguments`` rather than closed over
-        (closing over large arrays would bake them into the program).
+        Pure JAX function ``parameters -> scalar``.
     initial_parameters : jnp.ndarray
-        Starting point of the optimisation.
-    objective_arguments : tuple of jnp.ndarray, default=()
-        Data passed to ``objective`` after the parameters (design matrix,
-        response, weights, penalty strength, ...).
     n_steps : int, default=1500
-        Number of Adam iterations.
     learning_rate : float, default=0.05
-        Adam step size.
-    beta_first_moment, beta_second_moment : float
-        Exponential decay rates of the first and second moment estimates.
-    epsilon : float, default=1e-8
-        Numerical-stability constant in the denominator.
+    beta_first_moment, beta_second_moment, epsilon : float
+        Adam constants.
 
     Returns
     -------
     final_parameters : jnp.ndarray
-        Parameters after ``n_steps`` iterations.
-    loss_history : jnp.ndarray of shape (n_steps,)
-        Objective value at the start of each iteration.
+    loss_history : jnp.ndarray of shape (n_steps + 1,)
+        Objective at every iterate, the final one included.
     """
-    value_and_gradient = jax.value_and_grad(
-        lambda parameters: objective(parameters, *objective_arguments)
-    )
+    value_and_gradient = jax.value_and_grad(objective)
 
     def adam_step(state, step_index):
         parameters, first_moment, second_moment = state
@@ -62,15 +179,11 @@ def adam_minimize(
         first_moment = beta_first_moment * first_moment + (1 - beta_first_moment) * gradient
         second_moment = beta_second_moment * second_moment + (1 - beta_second_moment) * gradient**2
         iteration = step_index + 1.0
-        first_moment_unbiased = first_moment / (1 - beta_first_moment**iteration)
-        second_moment_unbiased = second_moment / (1 - beta_second_moment**iteration)
-        parameters = parameters - learning_rate * first_moment_unbiased / (
-            jnp.sqrt(second_moment_unbiased) + epsilon
-        )
+        parameters = parameters - learning_rate * (first_moment / (1 - beta_first_moment**iteration)) / (
+            jnp.sqrt(second_moment / (1 - beta_second_moment**iteration)) + epsilon)
         return (parameters, first_moment, second_moment), loss_value
 
     zeros = jnp.zeros_like(initial_parameters)
     (final_parameters, _, _), loss_history = jax.lax.scan(
-        adam_step, (initial_parameters, zeros, zeros), jnp.arange(n_steps, dtype=jnp.float32)
-    )
-    return final_parameters, loss_history
+        adam_step, (initial_parameters, zeros, zeros), jnp.arange(n_steps, dtype=jnp.float32))
+    return final_parameters, jnp.append(loss_history, objective(final_parameters))

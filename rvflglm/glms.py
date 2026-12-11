@@ -1,7 +1,5 @@
 """Concrete RVFL-GLM heads for frequency, severity and pure-premium pricing."""
 
-import numpy as np
-
 from .base import RVFLGLMRegressor
 from .families import gamma_family, poisson_family, tweedie_family
 
@@ -32,7 +30,7 @@ class RVFLGammaRegressor(RVFLGLMRegressor):
     """Gamma RVFL-GLM for average claim severity.
 
     Fit on ``ClaimAmount / ClaimNb`` for policies with at least one claim,
-    with ``sample_weight=ClaimNb``.
+    with ``sample_weight=ClaimNb``. The response must be strictly positive.
 
     Parameters
     ----------
@@ -41,10 +39,6 @@ class RVFLGammaRegressor(RVFLGLMRegressor):
 
     def _family(self):
         return gamma_family()
-
-    def _check_response(self, response):
-        if np.any(response <= 0):
-            raise ValueError("RVFLGammaRegressor requires a strictly positive response.")
 
 
 class RVFLTweedieRegressor(RVFLGLMRegressor):
@@ -69,24 +63,23 @@ class RVFLTweedieRegressor(RVFLGLMRegressor):
         activation="tanh",
         direct_link=True,
         scale_inputs=True,
+        solver="newton",
+        tol=1e-6,
+        max_iter=100,
         n_steps=1500,
         learning_rate=0.05,
         hidden_inputs="all",
         max_inputs_per_unit=None,
         weight_scale=1.0,
+        feature_groups=None,
+        compute_covariance=True,
         seed=42,
     ):
         super().__init__(
-            n_hidden=n_hidden,
-            alpha=alpha,
-            activation=activation,
-            direct_link=direct_link,
-            scale_inputs=scale_inputs,
-            n_steps=n_steps,
-            learning_rate=learning_rate,
-            hidden_inputs=hidden_inputs,
-            max_inputs_per_unit=max_inputs_per_unit,
-            weight_scale=weight_scale,
+            n_hidden=n_hidden, alpha=alpha, activation=activation, direct_link=direct_link,
+            scale_inputs=scale_inputs, solver=solver, tol=tol, max_iter=max_iter, n_steps=n_steps,
+            learning_rate=learning_rate, hidden_inputs=hidden_inputs, max_inputs_per_unit=max_inputs_per_unit,
+            weight_scale=weight_scale, feature_groups=feature_groups, compute_covariance=compute_covariance,
             seed=seed,
         )
         self.power = power

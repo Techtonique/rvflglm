@@ -13,72 +13,104 @@ eta  = [z, H(x), 1] · beta     mu   = exp(eta)         # only beta is trained
 | `RVFLGammaRegressor` | Gamma | `ClaimAmount / ClaimNb` (claimants) | `ClaimNb` |
 | `RVFLTweedieRegressor(power=1.5)` | Tweedie | `ClaimAmount / Exposure` | `Exposure` |
 
+`beta` is not a set of marginal effects: `eta` is linear in `beta` but nonlinear in `x`. Read effects through `summary`, `local_effects` and `integrated_gradients`, not through `coef_`.
+
 ## Install
 
 ```bash
-pip install -e .            # jax, numpy, scipy, scikit-learn
-pip install -e ".[plot]"    # + matplotlib for plots
+pip install -e .              # jax, numpy, scipy, scikit-learn, pandas
+pip install -e ".[plot]"      # + matplotlib
+pip install -e ".[test]"      # + pytest; then: pytest -q
 ```
 
-GPU: install a CUDA build of JAX; no code change needed.
+GPU: install a CUDA build of JAX and use `solver="adam"`.
 
 ## Quick start
 
 ```python
 from rvflglm import RVFLPoissonRegressor
 
-model = RVFLPoissonRegressor(n_hidden=200, alpha=1e-2, n_steps=1500, learning_rate=0.05)
+model = RVFLPoissonRegressor(hidden_inputs="continuous", max_inputs_per_unit=2,
+                             weight_scale=2.0, alpha=1e-3)
 model.fit(X_train, claim_rate, sample_weight=exposure)
+model.converged_, model.n_iter_, model.gradient_norm_    # solver diagnostics
 
-model.predict(X_test)                                    # expected claim rate
-model.score(X_test, claim_rate_test, exposure_test)      # deviance D²
-model.mean_deviance(X_test, claim_rate_test, exposure_test)
+model.predict(X_test)                                    # expected claim rate (float64)
+model.score(X_test, claim_rate_test, exposure_test)      # deviance D² (not R²)
 
-model.sensitivities(X_test)                              # exact d mu / d x_ij
-model.summary(X_test[:5000])                             # KRLS-style table: mean, std, t, p
-attributions, gap = model.integrated_gradients(X_test[:10])  # gap ≈ 0 (completeness)
-model.plot_importance(X_test[:5000], top_k=20)
+model.summary(X_test[:5000])                  # average effects, delta-method SE / p / CI, heterogeneity
+model.local_effects(X_test[:5000])            # per-policy, discrete-aware effects
+attributions, gap = model.integrated_gradients(X_test[:10])   # gap ≈ 0 (completeness)
+model.plot_sensitivity_distribution(X_test[:5000])
 model.plot_waterfall(X_test.iloc[0])
-model.local_effects(X_test[:5000])                       # discrete-aware per-policy effects
-model.plot_sensitivity_distribution(X_test[:5000], order_by="heterogeneity")
 ```
 
-All estimators are scikit-learn `BaseEstimator`s: `clone`, `GridSearchCV`, `Pipeline` work out of the box.
+Estimators are scikit-learn `BaseEstimator`s (`clone`, `Pipeline`, `GridSearchCV`). `GridSearchCV` does not pass exposure to `score` by default: enable metadata routing (`sklearn.set_config(enable_metadata_routing=True)`, then `model.set_fit_request(sample_weight=True).set_score_request(sample_weight=True)`) so cross-validated D² is exposure-weighted.
 
-## Design notes
+## Fitting
 
-- **Fitting.** Adam over `beta` only, compiled into one `jax.lax.scan`. Data are passed as runtime arguments rather than closed over, so large design matrices are not baked into the compiled program. The bias starts at log(weighted mean y), i.e. the null model.
-- **Penalty.** The objective is the *weighted mean* negative log-likelihood + `alpha * ||beta_without_bias||²`, so `alpha` does not depend on sample size (paper Eq. 4 uses a sum: `alpha_paper = alpha * sum(weights)`).
-- **Explanations** are with respect to the *original* inputs even when `scale_inputs=True`. Sensitivities are therefore per raw unit: a one-hot dummy (range 0–1) and `BonusMalus` (range 50–230) are not on the same scale. Integrated Gradients (`(x - baseline) * average gradient`) are expressed in prediction units and are the right comparison across features.
-- **Discrete variables.** A raw gradient with respect to a 0/1 dummy measures a slope in a direction the data never takes, and nudging one dummy alone breaks the one-hot constraint. `local_effects` therefore uses exact counterfactual switches for discrete variables: `mu(x_j=1) - mu(x_j=0)` for a standalone binary, and `mu(level k) - mu(reference level)` for a one-hot block, with the block kept valid. Blocks are inferred from `prefix_level` column names (or passed as `feature_groups`); the reference is the implicit level for `drop_first` encodings, otherwise the most frequent one. Continuous effects are gradient × training std, so every row of `plot_sensitivity_distribution` is in `mu` units.
-- **Integrated Gradients** use Gauss–Legendre quadrature of exact gradients on the `mu` scale (any activation); completeness gaps are ~1e-7 in float32.
+- **Solver.** The loss is convex in `beta`. The default `solver="newton"` runs Fisher scoring with a backtracking line search in float64 (rows processed in chunks), stopping when the max-abs gradient of the mean-scale objective is below `tol` (1e-6) — typically in 3–6 iterations. `solver="adam"` runs `n_steps` of Adam in float32 as a single compiled `lax.scan` for accelerators or very large data; its final gradient is checked and a `ConvergenceWarning` is raised above `tol`.
+- **Compilation.** Families are hashable by value and prediction functions are cached per architecture, so refits (grid searches, tuning loops) and repeated explanation calls reuse compiled programs.
+- **Penalty.** Weighted *mean* negative log-likelihood + `alpha * ||beta_without_bias||²`, so `alpha` does not depend on sample size (paper Eq. 4: `alpha_paper = alpha * sum(weights)`). With `scale_inputs=False`, the penalty on direct-link coefficients depends on each feature's units.
+- **Clipping.** Predictions and explanations clip `eta` to ±30 (float32 safety). `clipped_fraction_` reports how many training rows hit the bound, with a warning if any do; `predict_linear` returns the unclipped `eta`.
+- **Validation.** Hyperparameters, responses (finite, family support) and `sample_weight` (shape, finite, non-negative, positive sum) are checked in `fit`, `score` and `mean_deviance`.
+
+## Inference: what `summary` does and does not tell you
+
+`summary` reports, for each continuous input (per +1 sd), binary input (0 → 1) and one-hot level (vs its reference):
+
+- `average_effect` with `standard_error`, `z`, `p_value` and a confidence interval from the **delta method**: the average effect is a smooth function of `beta`, its Jacobian is computed exactly by autodiff, and `Cov(beta)` is the sandwich `H⁻¹ J H⁻¹` (penalised Fisher information, squared score contributions), robust to over-dispersion;
+- `std_across_policies`: how much the effect *varies* between policies — heterogeneity, not uncertainty.
+
+On 100 simulated datasets with a known truth, 95% intervals covered the true average effect 86–97% of the time (z-score spread 0.94–1.16); the lowest coverage was for a strongly nonlinear effect, where the ridge penalty and the random basis bias the estimate. The standard errors are **conditional on the random hidden layer, the hyperparameters and the rows averaged over**, and ignore dependence between policies. For pricing decisions, add a bootstrap over refits (and hidden-layer seeds).
+
+## Discrete variables
+
+A gradient with respect to a 0/1 dummy is a slope in a direction the data never takes, and moving one dummy alone breaks the one-hot constraint. Effects therefore use exact counterfactual switches: `mu(x_j=1) - mu(x_j=0)` for binaries and `mu(level k) - mu(reference level)` within one-hot blocks, block kept valid.
+
+The encoding is **fixed at fit time** (`binary_columns_`, `feature_groups_`, `reference_levels_`), so explaining any subset of rows treats columns identically. Without `feature_groups`, only *full* one-hot blocks are inferred (same prefix before the last `_`, exactly one active level in every training row); independent flags such as `is_diesel` / `is_new` are never merged. Declare `drop_first` blocks and level names containing `_` explicitly:
+
+```python
+RVFLPoissonRegressor(feature_groups={"Region": ["Region_R24", "Region_R43", "Region_R53"]})
+```
 
 ## Sparse hidden layers
 
-The paper's RVFL mixes every input (one-hot dummies included) in every hidden
-unit, with small weights. On a realistic simulated portfolio this layer adds
-almost nothing over a plain GLM. Letting each unit see only 1–2 continuous
-factors, with wider weights, gives a random basis of univariate shapes and
-pairwise interactions:
+The paper's RVFL mixes every input (one-hot dummies included) in every hidden unit, with small weights; on realistic portfolios it behaves like a plain GLM. Letting each unit see only 1–2 continuous factors, with wider weights, gives a random basis of univariate shapes and pairwise interactions: `hidden_inputs="continuous", max_inputs_per_unit=2, weight_scale=2.0`.
 
-```python
-RVFLPoissonRegressor(hidden_inputs="continuous", max_inputs_per_unit=2,
-                     weight_scale=2.0, alpha=1e-3)
-```
+## Benchmark: how far from GLM-shaped must the data be?
 
-See `benchmarks/nonlinearity_sweep.py` (simulator: `rvflglm.datasets.simulate_motor_portfolio`).
+`benchmarks/nonlinearity_sweep.py` simulates realistic French-style motor portfolios (`rvflglm.datasets.simulate_motor_portfolio`: geographic clustering, bonus–malus tied to driver age, partial exposure, 1% large claims) whose risk moves from a log-linear tariff (nonlinearity 0) to fully nonlinear (1) at constant signal strength. 20 independent portfolios of 150,000 policies per level; every model tuned on the same validation split. Share of the oracle's test D² attained, mean ± 95% interval:
+
+| Task | Nonlinearity | GLM | GLM binned | Spline GLM | HGB | RVFL (paper) | RVFL sparse |
+|---|---|---|---|---|---|---|---|
+| Frequency | 0 | **98.5** ± 0.4 | 87.6 ± 0.9 | 97.0 ± 0.7 | 93.8 ± 1.0 | **98.4** ± 0.4 | 97.5 ± 0.5 |
+| | 0.5 | 94.6 ± 0.8 | 82.3 ± 1.1 | **96.7** ± 0.4 | 93.5 ± 1.0 | 94.5 ± 0.8 | **96.4** ± 0.5 |
+| | 1 | 86.7 ± 1.0 | 74.9 ± 1.4 | **95.7** ± 0.6 | 92.0 ± 0.8 | 86.9 ± 1.0 | 94.5 ± 0.8 |
+| Severity | 0 | **91.6** ± 3.0 | 79.0 ± 3.6 | 79.6 ± 5.8 | 76.0 ± 7.8 | **92.3** ± 3.1 | **89.5** ± 3.2 |
+| | 0.5 | 63.9 ± 5.3 | 81.0 ± 6.2 | **83.0** ± 5.5 | 76.6 ± 4.7 | 63.0 ± 4.7 | **83.4** ± 4.3 |
+| | 1 | 28.7 ± 6.5 | 73.0 ± 4.2 | **79.1** ± 4.3 | **83.4** ± 2.6 | 29.2 ± 5.8 | **77.8** ± 4.5 |
+
+What this shows, on simulated data:
+
+- The paper's dense RVFL-GLM is indistinguishable from a plain GLM at every level.
+- The sparse RVFL-GLM is close to the best model everywhere, but does **not** beat an additive spline GLM (GAM): on frequency it trails by about 1 point at nonlinearity 1 (lower in 18 of 20 portfolios); on severity the two are within noise, except on a log-linear truth, where the sparse RVFL is 10 points better (splines overfit 12k heavy-tailed claims).
+- All GLM-type models are calibrated at portfolio level (predicted / observed within 0.3%); HGB under-predicts severity by 2.7%.
+- Fitting the sparse RVFL costs about 4 s per candidate on 96k policies, against well under 1 s for the spline GLM.
+
+The case for the RVFL-GLM is therefore not accuracy over a well-built GAM, but one model that is competitive without choosing knots or interactions by hand, with exact, discrete-aware, per-policy explanations. Real-data validation (freMTPL2, beMTPL97) remains to be done. Rerun with `python benchmarks/nonlinearity_sweep.py` then `python benchmarks/plot_sweep.py`.
 
 ## Layout
 
 ```
-rvflglm/families.py   Poisson / Gamma / Tweedie losses and deviances
-rvflglm/optim.py      Adam as a single lax.scan
+rvflglm/families.py   Poisson / Gamma / Tweedie: losses, deviances, score and Fisher weight
+rvflglm/optim.py      Newton (Fisher scoring, float64) and Adam (lax.scan) solvers
 rvflglm/base.py       RVFLGLMRegressor: fit / predict / score / explain / plot
 rvflglm/glms.py       concrete heads + combined_pure_premium
-rvflglm/explain.py    model-agnostic sensitivities, KRLS summary, IG, local effects
+rvflglm/explain.py    sensitivities, IG, fit-time effect plan, local effects, delta-method summary
 rvflglm/datasets.py   realistic motor portfolio simulator with a nonlinearity knob
-examples/fremtpl_pricing.py   frequency × severity vs Tweedie on freMTPL2
-benchmarks/                   sklearn GLM / binned GLM / HGB comparisons, nonlinearity sweep
+examples/             frequency × severity vs Tweedie on freMTPL2 (synthetic fallback offline)
+benchmarks/           sklearn GLM / binned / spline GLM / HGB comparisons, nonlinearity sweep
 tests/                pytest suite
 ```
 
