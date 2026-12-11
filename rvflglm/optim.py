@@ -34,8 +34,9 @@ def glm_objective_pieces(design_matrix, coefficients, response, sample_weight, f
     coefficients : np.ndarray of shape (n_coefficients,)
     response, sample_weight : np.ndarray of shape (n_samples,)
     family : Family
-    penalty : float
-        Sum-scale ridge strength ``alpha * sum(sample_weight)``.
+    penalty : float or np.ndarray of shape (n_coefficients,)
+        Sum-scale ridge strength ``alpha * sum(sample_weight)``, scalar or one
+        value per coefficient (block-wise priors). The bias is never penalised.
     eta_bound : float
         Linear predictor clipped to ``[-eta_bound, eta_bound]`` (overflow guard;
         not applied with the identity link).
@@ -45,13 +46,16 @@ def glm_objective_pieces(design_matrix, coefficients, response, sample_weight, f
     Returns
     -------
     dict
-        ``objective``, ``gradient``, ``clipped_fraction``, and when requested
-        ``fisher_information`` (penalty included) and ``score_outer_product``.
+        ``objective``, ``gradient``, ``clipped_fraction``, ``deviance`` and
+        ``pearson_statistic`` (weighted sums of unit deviances and of squared
+        Pearson residuals), and when requested ``fisher_information``
+        (penalty included), ``data_fisher_information`` (penalty excluded) and
+        ``score_outer_product``.
     """
     n_coefficients = len(coefficients)
-    penalty_mask = np.ones(n_coefficients)
-    penalty_mask[-1] = 0.0
-    objective, n_clipped = 0.0, 0
+    penalty_vector = np.broadcast_to(np.asarray(penalty, dtype=np.float64), (n_coefficients,)).copy()
+    penalty_vector[-1] = 0.0
+    objective, n_clipped, deviance, pearson_statistic = 0.0, 0, 0.0, 0.0
     gradient = np.zeros(n_coefficients)
     fisher_information = np.zeros((n_coefficients, n_coefficients)) if with_curvature else None
     score_outer_product = np.zeros((n_coefficients, n_coefficients)) if with_curvature else None
@@ -63,18 +67,24 @@ def glm_objective_pieces(design_matrix, coefficients, response, sample_weight, f
         n_clipped += int(np.sum(np.abs(linear_predictor) > bound))
         linear_predictor = np.clip(linear_predictor, -bound, bound)
         weights, observed = sample_weight[rows], response[rows]
-        objective += float(weights @ family.negative_log_likelihood(observed, family.inverse_link(linear_predictor)))
+        mean_response = family.inverse_link(linear_predictor)
+        unit_deviances = family.unit_deviance(observed, mean_response)
+        deviance += float(weights @ unit_deviances)
+        objective += 0.5 * float(weights @ unit_deviances)
+        pearson_statistic += float(weights @ ((observed - mean_response) ** 2 / family.variance(mean_response)))
         score, fisher_weight = family.score_and_fisher_weight(observed, linear_predictor)
         gradient += design_chunk.T @ (weights * score)
         if with_curvature:
             fisher_information += design_chunk.T @ ((weights * fisher_weight)[:, None] * design_chunk)
             weighted_scores = design_chunk * (weights * score)[:, None]
             score_outer_product += weighted_scores.T @ weighted_scores
-    objective += penalty * float(np.sum(penalty_mask * coefficients**2))
-    gradient += 2.0 * penalty * penalty_mask * coefficients
-    pieces = {"objective": objective, "gradient": gradient, "clipped_fraction": n_clipped / len(response)}
+    objective += float(np.sum(penalty_vector * coefficients**2))
+    gradient += 2.0 * penalty_vector * coefficients
+    pieces = {"objective": objective, "gradient": gradient, "clipped_fraction": n_clipped / len(response),
+              "deviance": deviance, "pearson_statistic": pearson_statistic}
     if with_curvature:
-        pieces["fisher_information"] = fisher_information + 2.0 * penalty * np.diag(penalty_mask)
+        pieces["data_fisher_information"] = fisher_information
+        pieces["fisher_information"] = fisher_information + 2.0 * np.diag(penalty_vector)
         pieces["score_outer_product"] = score_outer_product
     return pieces
 
@@ -89,8 +99,9 @@ def newton_minimize(design_matrix, initial_coefficients, response, sample_weight
     initial_coefficients : np.ndarray of shape (n_coefficients,)
     response, sample_weight : np.ndarray of shape (n_samples,)
     family : Family
-    penalty : float
-        Sum-scale ridge strength ``alpha * sum(sample_weight)``.
+    penalty : float or np.ndarray of shape (n_coefficients,)
+        Sum-scale ridge strength ``alpha * sum(sample_weight)`` (scalar or per
+        coefficient; the bias is never penalised).
     eta_bound : float, default=50
         Overflow guard on the linear predictor (float64; log and logit links).
     tol : float, default=1e-6
@@ -104,8 +115,9 @@ def newton_minimize(design_matrix, initial_coefficients, response, sample_weight
     dict
         ``coefficients``, ``objective_history`` (sum scale, one value per
         iterate including the last), ``n_iter``, ``converged``,
-        ``gradient_norm`` (mean scale), ``clipped_fraction``,
-        ``fisher_information`` and ``score_outer_product`` at the solution.
+        ``gradient_norm`` (mean scale), ``clipped_fraction``, and at the
+        solution ``fisher_information``, ``data_fisher_information``,
+        ``score_outer_product``, ``deviance`` and ``pearson_statistic``.
     """
     total_weight = float(np.sum(sample_weight))
     coefficients = np.asarray(initial_coefficients, dtype=np.float64).copy()
@@ -146,7 +158,10 @@ def newton_minimize(design_matrix, initial_coefficients, response, sample_weight
         "gradient_norm": float(np.max(np.abs(pieces["gradient"])) / total_weight),
         "clipped_fraction": pieces["clipped_fraction"],
         "fisher_information": pieces["fisher_information"],
+        "data_fisher_information": pieces["data_fisher_information"],
         "score_outer_product": pieces["score_outer_product"],
+        "deviance": pieces["deviance"],
+        "pearson_statistic": pieces["pearson_statistic"],
     }
 
 

@@ -10,7 +10,14 @@ Model (link ``g``, inverse ``g^-1``)::
 Only ``coefficients`` are trained, by L2-penalised maximum likelihood (bias
 unpenalised). The problem is convex: the default solver is Fisher scoring in
 float64, which converges to the exact optimum and yields the information
-matrices behind the sandwich covariance used for inference.
+matrices behind both the sandwich covariance and the Laplace posterior.
+
+Bayesian reading: the ridge penalty is a Gaussian prior on the coefficients,
+``beta ~ N(0, lambda^-1 I)`` with ``lambda = 2 alpha sum(w) / phi`` (``phi``
+the dispersion). The Laplace approximation of the posterior is
+``N(beta_hat, phi H^-1)`` with ``H`` the penalised Fisher information, and
+``alpha="evidence"`` chooses the prior precisions by maximising the Laplace
+approximation of the marginal likelihood (MacKay's fixed-point updates).
 """
 
 import warnings
@@ -21,6 +28,7 @@ import jax.numpy as jnp
 import numpy as np
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 from sklearn.exceptions import ConvergenceWarning
+from scipy import stats
 from sklearn.utils.validation import _check_sample_weight, check_is_fitted, validate_data
 
 from .explain import (
@@ -59,15 +67,81 @@ _design_matrix_jit = jax.jit(_design_matrix, static_argnames=("activation_name",
 
 
 @lru_cache(maxsize=None)
-def _row_mean_function(activation_name, direct_link, family):
-    """One ``(parameters, row) -> mu`` function per (architecture, family), so
-    explanation programs compile once per configuration, not once per call."""
+def _row_mean_function(activation_name, direct_link, family, scale="mean"):
+    """One ``(parameters, row) -> mu`` (or ``-> eta`` when ``scale="link"``)
+    function per configuration, so explanation programs compile once per
+    configuration, not once per call."""
     bound = family.linear_predictor_bound(LINEAR_PREDICTOR_BOUND)
 
-    def row_mean(parameters, row):
+    def row_prediction(parameters, row):
         linear_predictor = _design_matrix(row, parameters["network"], activation_name, direct_link) @ parameters["coefficients"]
-        return family.inverse_link(jnp.clip(linear_predictor, -bound, bound))
-    return row_mean
+        clipped = jnp.clip(linear_predictor, -bound, bound)
+        return clipped if scale == "link" else family.inverse_link(clipped)
+    return row_prediction
+
+
+def _dispersion(family, setting, pearson_statistic, n_observations, effective_degrees_of_freedom):
+    """Fixed, canonical (1 for Poisson and binomial) or Pearson dispersion."""
+    if not isinstance(setting, str):
+        return float(setting)
+    if setting == "auto" and family.name in ("poisson", "binomial"):
+        return 1.0
+    return pearson_statistic / max(n_observations - effective_degrees_of_freedom, 1.0)
+
+
+def _inverse_and_log_determinant(symmetric_matrix):
+    """Inverse and log-determinant of a symmetric positive (semi)definite matrix."""
+    eigenvalues, eigenvectors = np.linalg.eigh(symmetric_matrix)
+    eigenvalues = np.maximum(eigenvalues, eigenvalues.max() * 1e-14)
+    return (eigenvectors / eigenvalues) @ eigenvectors.T, float(np.sum(np.log(eigenvalues)))
+
+
+def _evidence_fit(design_matrix, initial_coefficients, response, sample_weight, family, blocks, dispersion_setting,
+                  n_observations, tol, max_iter, evidence_max_iter):
+    """Maximise the Laplace evidence over one prior precision per block (MacKay updates).
+
+    With prior precision ``lambda_b`` on block ``b`` and dispersion ``phi``,
+    the sum-scale penalty is ``phi lambda_b / 2``; the updates are
+    ``gamma_b = k_b - lambda_b tr_b(A^-1)`` and ``lambda_b = gamma_b / ||beta_b||²``
+    with ``A = H / phi``, alternated with Pearson updates of ``phi``. Stops when
+    the penalties change by less than 0.01% or the log evidence by less than
+    1e-4 nats (fixed-point updates crawl along flat directions of the evidence).
+    """
+    penalty = np.zeros(design_matrix.shape[1])
+    for indices in blocks.values():
+        penalty[indices] = 1e-2 * sample_weight.sum()
+    coefficients, history, evidence_converged = initial_coefficients, [], False
+    for evidence_iteration in range(1, evidence_max_iter + 1):
+        result = newton_minimize(design_matrix, coefficients, response, sample_weight, family, penalty,
+                                 SOLVER_LINEAR_PREDICTOR_BOUND, tol, max_iter)
+        coefficients = result["coefficients"]
+        fisher_inverse, log_determinant = _inverse_and_log_determinant(result["fisher_information"])
+        effective_degrees_of_freedom = float(np.sum(result["data_fisher_information"] * fisher_inverse))
+        dispersion = _dispersion(family, dispersion_setting, result["pearson_statistic"], n_observations,
+                                 effective_degrees_of_freedom)
+        new_penalty, log_evidence = penalty.copy(), -result["deviance"] / (2 * dispersion)
+        log_evidence -= 0.5 * (log_determinant - len(coefficients) * np.log(dispersion))
+        for indices in blocks.values():
+            precision = 2 * penalty[indices[0]] / dispersion
+            squared_norm = float(np.sum(coefficients[indices] ** 2))
+            log_evidence += 0.5 * len(indices) * np.log(precision) - 0.5 * precision * squared_norm
+            well_determined = len(indices) - 2 * penalty[indices[0]] * float(np.trace(fisher_inverse[np.ix_(indices, indices)]))
+            new_precision = max(well_determined, 1e-8) / max(squared_norm, 1e-300)
+            new_penalty[indices] = min(dispersion * new_precision / 2, 1e12 * sample_weight.sum())
+        history.append({"iteration": evidence_iteration, "log_evidence": log_evidence, "dispersion": dispersion,
+                        "effective_degrees_of_freedom": effective_degrees_of_freedom,
+                        **{f"alpha_{name}": penalty[indices[0]] / sample_weight.sum() for name, indices in blocks.items()}})
+        fitted_penalty = penalty
+        penalty_stable = np.max(np.abs(np.log(new_penalty[penalty > 0] / penalty[penalty > 0]))) < 1e-4
+        evidence_flat = len(history) > 1 and abs(history[-1]["log_evidence"] - history[-2]["log_evidence"]) < 1e-4
+        if penalty_stable or evidence_flat:  # flat evidence: further updates change the fit negligibly
+            evidence_converged = True
+            break
+        penalty = new_penalty
+    result.update(penalty=fitted_penalty, dispersion=dispersion, effective_degrees_of_freedom=effective_degrees_of_freedom,
+                  log_evidence=log_evidence, evidence_history=history, evidence_iterations=evidence_iteration,
+                  evidence_converged=evidence_converged)
+    return result
 
 
 @partial(jax.jit, static_argnames=("family", "n_steps"))
@@ -94,10 +168,13 @@ class RVFLGLMBase(BaseEstimator):
     ----------
     n_hidden : int, default=200
         Number of fixed random hidden units ``m``.
-    alpha : float, default=1e-2
+    alpha : float or "evidence", default=1e-2
         L2 penalty on all coefficients except the bias. The data term is a
         weighted *mean*, so this is ``alpha * sum(weights)`` in the paper's
         Eq. (4) and does not need rescaling when the sample size changes.
+        ``"evidence"``: chosen by maximising the Laplace approximation of the
+        marginal likelihood under the Gaussian prior (Newton solver only); the
+        result is in ``alpha_``.
     activation : {"tanh", "relu", "sigmoid", "gelu", "sin"}, default="tanh"
         Hidden-layer activation.
     direct_link : bool, default=True
@@ -142,9 +219,20 @@ class RVFLGLMBase(BaseEstimator):
         one-hot blocks are inferred from ``prefix_level`` column names (see
         :func:`rvflglm.explain.infer_one_hot_groups`); declare ``drop_first``
         blocks and level names containing ``_`` explicitly.
+    prior_blocks : {"shared", "direct_hidden"}, default="shared"
+        With ``alpha="evidence"``: one prior precision for all coefficients,
+        or one for the direct-link block and one for the hidden block.
+    dispersion : "auto", "pearson" or float, default="auto"
+        Dispersion ``phi``. ``"auto"``: 1 for Poisson and binomial, Pearson
+        estimate otherwise; ``"pearson"``: always estimated (quasi-likelihood
+        over-dispersion); a float fixes it. The Pearson estimate divides by
+        ``n - edf``, with ``edf`` the effective degrees of freedom.
+    evidence_max_iter : int, default=50
+        Maximum evidence (MacKay) updates with ``alpha="evidence"``.
     compute_covariance : bool, default=True
-        Compute the sandwich covariance of the coefficients at fit time
-        (needed for the standard errors in :meth:`summary`).
+        Compute the sandwich covariance and the Laplace posterior covariance
+        of the coefficients at fit time (needed for :meth:`summary` and
+        :meth:`predict_interval`).
     seed : int, default=42
         Seed of the random hidden layer.
 
@@ -159,6 +247,21 @@ class RVFLGLMBase(BaseEstimator):
         with ``H`` the penalised Fisher information and ``J`` the sum of
         squared score contributions. Robust to over-dispersion; conditional
         on the random hidden layer and hyperparameters.
+    posterior_covariance_ : np.ndarray or None
+        Laplace posterior covariance ``phi H^-1`` (Gaussian prior, bias flat).
+    alpha_ : float or dict of str to float
+        Penalty used (per block with ``prior_blocks="direct_hidden"``).
+    prior_precision_ : float or dict of str to float
+        Prior precision(s) ``lambda = 2 alpha sum(w) / phi``.
+    dispersion_ : float
+        Dispersion ``phi`` at the solution.
+    effective_degrees_of_freedom_ : float
+        ``tr(F H^-1)`` with ``F`` the unpenalised Fisher information (bias included).
+    log_evidence_ : float or None
+        Laplace log marginal likelihood up to terms free of the prior
+        precisions (``alpha="evidence"`` only).
+    evidence_history_ : list of dict or None
+        Log evidence, dispersion, edf and alphas along the evidence updates.
     converged_ : bool
         Whether the mean-scale gradient norm reached ``tol``.
     n_iter_ : int
@@ -197,6 +300,9 @@ class RVFLGLMBase(BaseEstimator):
         max_inputs_per_unit=None,
         weight_scale=1.0,
         feature_groups=None,
+        prior_blocks="shared",
+        dispersion="auto",
+        evidence_max_iter=50,
         compute_covariance=True,
         seed=42,
     ):
@@ -214,6 +320,9 @@ class RVFLGLMBase(BaseEstimator):
         self.max_inputs_per_unit = max_inputs_per_unit
         self.weight_scale = weight_scale
         self.feature_groups = feature_groups
+        self.prior_blocks = prior_blocks
+        self.dispersion = dispersion
+        self.evidence_max_iter = evidence_max_iter
         self.compute_covariance = compute_covariance
         self.seed = seed
 
@@ -231,7 +340,16 @@ class RVFLGLMBase(BaseEstimator):
 
         is_integer = lambda value: isinstance(value, (int, np.integer)) and not isinstance(value, bool)
         require(is_integer(self.n_hidden) and self.n_hidden >= 1, "n_hidden must be a positive integer.")
-        require(np.isfinite(self.alpha) and self.alpha >= 0, "alpha must be a finite non-negative number.")
+        require(isinstance(self.alpha, str) and self.alpha == "evidence"
+                or not isinstance(self.alpha, str) and np.isfinite(self.alpha) and self.alpha >= 0,
+                "alpha must be a finite non-negative number or 'evidence'.")
+        require(self.alpha != "evidence" or self.solver == "newton", "alpha='evidence' requires solver='newton'.")
+        require(self.prior_blocks in ("shared", "direct_hidden"), "prior_blocks must be 'shared' or 'direct_hidden'.")
+        require(self.dispersion in ("auto", "pearson") if isinstance(self.dispersion, str)
+                else np.isfinite(self.dispersion) and self.dispersion > 0,
+                "dispersion must be 'auto', 'pearson' or a positive number.")
+        require(is_integer(self.evidence_max_iter) and self.evidence_max_iter >= 1,
+                "evidence_max_iter must be a positive integer.")
         require(self.activation in ACTIVATIONS, f"activation must be one of {sorted(ACTIVATIONS)}.")
         require(self.solver in ("newton", "adam"), "solver must be 'newton' or 'adam'.")
         require(self.tol > 0, "tol must be positive.")
@@ -305,15 +423,30 @@ class RVFLGLMBase(BaseEstimator):
         total_weight = sample_weight.sum()
         initial_coefficients = np.zeros(design_matrix.shape[1])
         initial_coefficients[-1] = family.initial_linear_predictor(response, sample_weight)  # null model
-        sum_scale_penalty = self.alpha * total_weight
+        n_observations = float(np.sum(sample_weight > 0))
+        blocks = self._prior_blocks(n_features)
+        self.log_evidence_, self.evidence_history_ = None, None
+
+        if self.alpha == "evidence":
+            result = _evidence_fit(design_matrix, initial_coefficients, response, sample_weight, family, blocks,
+                                   self.dispersion, n_observations, self.tol, self.max_iter, self.evidence_max_iter)
+            penalty = result["penalty"]
+            self.log_evidence_, self.evidence_history_ = result["log_evidence"], result["evidence_history"]
+            if not result["evidence_converged"]:
+                warnings.warn(f"Evidence maximisation did not converge in {self.evidence_max_iter} updates.",
+                              ConvergenceWarning)
+        else:
+            penalty = np.full(design_matrix.shape[1], self.alpha * total_weight)
+        penalty[-1] = 0.0
 
         if self.solver == "newton":
-            result = newton_minimize(design_matrix, initial_coefficients, response, sample_weight, family,
-                                     sum_scale_penalty, SOLVER_LINEAR_PREDICTOR_BOUND, self.tol, self.max_iter)
+            if self.alpha != "evidence":
+                result = newton_minimize(design_matrix, initial_coefficients, response, sample_weight, family,
+                                         penalty, SOLVER_LINEAR_PREDICTOR_BOUND, self.tol, self.max_iter)
             coefficients = result["coefficients"]
             self.loss_history_ = result["objective_history"] / total_weight
             self.n_iter_, self.converged_, self.gradient_norm_ = result["n_iter"], result["converged"], result["gradient_norm"]
-            information = (result["fisher_information"], result["score_outer_product"])
+            pieces = result
         else:
             adam_coefficients, loss_history = _adam_fit(
                 jnp.asarray(initial_coefficients, jnp.float32), jnp.asarray(design_matrix),
@@ -321,12 +454,11 @@ class RVFLGLMBase(BaseEstimator):
                 jnp.float32(self.alpha), jnp.float32(self.learning_rate), family, int(self.n_steps))
             coefficients = np.asarray(adam_coefficients, dtype=np.float64)
             pieces = glm_objective_pieces(design_matrix, coefficients, response, sample_weight, family,
-                                          sum_scale_penalty, SOLVER_LINEAR_PREDICTOR_BOUND, self.compute_covariance)
+                                          penalty, SOLVER_LINEAR_PREDICTOR_BOUND, with_curvature=True)
             self.loss_history_ = np.asarray(loss_history, dtype=np.float64)
             self.n_iter_ = int(self.n_steps)
             self.gradient_norm_ = float(np.max(np.abs(pieces["gradient"])) / total_weight)
             self.converged_ = self.gradient_norm_ < self.tol
-            information = (pieces.get("fisher_information"), pieces.get("score_outer_product"))
 
         if not np.all(np.isfinite(coefficients)):
             raise FloatingPointError("Non-finite coefficients: lower learning_rate or use solver='newton'.")
@@ -344,12 +476,26 @@ class RVFLGLMBase(BaseEstimator):
 
         self.coefficients_ = coefficients
         self.coef_, self.intercept_ = coefficients[:-1], float(coefficients[-1])
-        self.coefficient_covariance_ = None
+        fisher_inverse, _ = _inverse_and_log_determinant(pieces["fisher_information"])
+        self.effective_degrees_of_freedom_ = float(np.sum(pieces["data_fisher_information"] * fisher_inverse))
+        self.dispersion_ = _dispersion(family, self.dispersion, pieces["pearson_statistic"], n_observations,
+                                       self.effective_degrees_of_freedom_)
+        block_alphas = {name: float(penalty[indices[0]] / total_weight) for name, indices in blocks.items()}
+        block_precisions = {name: 2 * value * total_weight / self.dispersion_ for name, value in block_alphas.items()}
+        self.alpha_ = block_alphas["all"] if list(blocks) == ["all"] else block_alphas
+        self.prior_precision_ = block_precisions["all"] if list(blocks) == ["all"] else block_precisions
+        self.coefficient_covariance_, self.posterior_covariance_ = None, None
         if self.compute_covariance:
-            fisher_information, score_outer_product = information
-            bread_inverse = np.linalg.pinv(fisher_information, hermitian=True)
-            self.coefficient_covariance_ = bread_inverse @ score_outer_product @ bread_inverse
+            self.coefficient_covariance_ = fisher_inverse @ pieces["score_outer_product"] @ fisher_inverse
+            self.posterior_covariance_ = self.dispersion_ * fisher_inverse
         return self
+
+    def _prior_blocks(self, n_features):
+        """Indices of the penalised coefficient blocks (bias, the last coefficient, excluded)."""
+        n_direct = n_features if self.direct_link else 0
+        if self.prior_blocks == "shared" or n_direct == 0:
+            return {"all": np.arange(n_direct + self.n_hidden)}
+        return {"direct": np.arange(n_direct), "hidden": np.arange(n_direct, n_direct + self.n_hidden)}
 
     def _feature_labels(self, feature_names=None):
         if feature_names is not None:
@@ -452,31 +598,121 @@ class RVFLGLMBase(BaseEstimator):
         return 1.0 - self.mean_deviance(X, y, weights) / null_deviance
 
     # ------------------------------------------------------------------ #
+    # Bayesian uncertainty (Laplace posterior)
+    # ------------------------------------------------------------------ #
+    def _require_posterior(self):
+        check_is_fitted(self, "coefficients_")
+        if self.posterior_covariance_ is None:
+            raise ValueError("Refit with compute_covariance=True to use the posterior.")
+
+    def predict_interval(self, X, level=0.95, kind="mean", sample_weight=None, n_samples=2000, seed=None):
+        """Bayesian intervals: credible interval for ``mu(x)`` or predictive interval for ``y``.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+        level : float, default=0.95
+            Interval probability.
+        kind : {"mean", "observation"}, default="mean"
+            ``"mean"``: equal-tailed credible interval for ``mu(x)``, from the
+            Gaussian Laplace posterior of ``eta(x)`` mapped through the inverse
+            link (exact under the approximation, no sampling). ``"observation"``:
+            equal-tailed posterior predictive interval for a new response,
+            from :meth:`sample_posterior_predictive` quantiles.
+        sample_weight : array-like of shape (n_samples,), optional
+            Weights of the new observations (exposure, claim counts), used by
+            ``kind="observation"`` only.
+        n_samples : int, default=2000
+            Posterior predictive draws (``kind="observation"``).
+        seed : int, optional
+            Seed of the draws.
+
+        Returns
+        -------
+        lower, upper : np.ndarray of shape (n_samples,)
+        """
+        if not 0 < level < 1:
+            raise ValueError("level must lie in (0, 1).")
+        if kind == "observation":
+            draws = self.sample_posterior_predictive(X, n_samples, sample_weight, seed)
+            return tuple(np.quantile(draws, [(1 - level) / 2, (1 + level) / 2], axis=0))
+        if kind != "mean":
+            raise ValueError("kind must be 'mean' or 'observation'.")
+        self._require_posterior()
+        design = np.asarray(self._design(self._validated_inputs(X)), dtype=np.float64)
+        linear_predictor = design @ self.coefficients_
+        standard_error = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", design, self.posterior_covariance_, design), 0.0))
+        critical_value = stats.norm.ppf((1 + level) / 2)
+        family = self._family()
+        bound = family.linear_predictor_bound(LINEAR_PREDICTOR_BOUND)
+        to_mean = lambda eta: family.inverse_link(np.clip(eta, -bound, bound))
+        return to_mean(linear_predictor - critical_value * standard_error), to_mean(linear_predictor + critical_value * standard_error)
+
+    def sample_posterior_predictive(self, X, n_samples=1000, sample_weight=None, seed=None, parameter_uncertainty=True):
+        """Draws of new responses: coefficients from the Laplace posterior, then family noise.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_rows, n_features)
+        n_samples : int, default=1000
+        sample_weight : array-like of shape (n_rows,), optional
+            Weights of the new observations (exposure for rates, claim counts
+            for average severities); the response is on the training scale.
+        seed : int, optional
+        parameter_uncertainty : bool, default=True
+            ``False`` fixes the coefficients at their estimate (plug-in
+            predictive: family noise only).
+
+        Returns
+        -------
+        np.ndarray of shape (n_samples, n_rows)
+        """
+        self._require_posterior()
+        design = np.asarray(self._design(self._validated_inputs(X)), dtype=np.float64)
+        weights = self._validated_weights(sample_weight, design)
+        random_generator = np.random.default_rng(seed)
+        if parameter_uncertainty:
+            eigenvalues, eigenvectors = np.linalg.eigh(self.posterior_covariance_)
+            square_root = eigenvectors * np.sqrt(np.maximum(eigenvalues, 0.0))
+            coefficient_draws = self.coefficients_ + random_generator.standard_normal((n_samples, len(self.coefficients_))) @ square_root.T
+        else:
+            coefficient_draws = np.broadcast_to(self.coefficients_, (n_samples, len(self.coefficients_)))
+        family = self._family()
+        bound = family.linear_predictor_bound(LINEAR_PREDICTOR_BOUND)
+        mean_draws = family.inverse_link(np.clip(coefficient_draws @ design.T, -bound, bound))
+        return family.sample(mean_draws, self.dispersion_, weights[None, :], random_generator)
+
+    # ------------------------------------------------------------------ #
     # Exact interpretability
     # ------------------------------------------------------------------ #
-    def _explainer(self):
+    def _explainer(self, scale="mean"):
         """``(prediction_function, parameters)`` for :mod:`rvflglm.explain`."""
-        return (_row_mean_function(self.activation, self.direct_link, self._family()),
+        if scale not in ("mean", "link"):
+            raise ValueError("scale must be 'mean' or 'link'.")
+        return (_row_mean_function(self.activation, self.direct_link, self._family(), scale),
                 {"network": self.network_, "coefficients": jnp.asarray(self.coefficients_, jnp.float32)})
 
     def _effect_plan(self, feature_names=None):
         return build_effect_plan(self._feature_labels(feature_names), self.binary_columns_,
                                  self.feature_groups_, self.reference_levels_, self.input_std_)
 
-    def sensitivities(self, X):
-        """Exact gradients ``d mu(x_i) / d x_ij`` (per raw unit of each input).
+    def sensitivities(self, X, scale="mean"):
+        """Exact gradients ``d mu(x_i) / d x_ij`` (or ``d eta / d x_ij``), per raw input unit.
 
         Parameters
         ----------
         X : array-like of shape (n_samples, n_features)
+        scale : {"mean", "link"}, default="mean"
+            Differentiate ``mu`` or the linear predictor ``eta`` (with a log
+            link, ``d eta / d x`` is the relative effect ``d log mu / d x``).
 
         Returns
         -------
         np.ndarray of shape (n_samples, n_features)
         """
-        return pointwise_sensitivities(*self._explainer(), self._validated_inputs(X))
+        return pointwise_sensitivities(*self._explainer(scale), self._validated_inputs(X))
 
-    def local_effects(self, X, feature_names=None):
+    def local_effects(self, X, feature_names=None, scale="mean"):
         """Per-policy local effects with the encoding fixed at fit time.
 
         Continuous inputs: exact gradient × training std (+1 sd move).
@@ -488,6 +724,12 @@ class RVFLGLMBase(BaseEstimator):
         X : array-like of shape (n_samples, n_features)
         feature_names : sequence of str, optional
             Labels only; they do not change how columns are treated.
+        scale : {"mean", "link"}, default="mean"
+            Effects on ``mu`` or on ``eta``. On the link scale, an additive
+            model has the same effect for every policy with the same value of
+            the feature, so any spread across policies reflects interactions;
+            on the ``mu`` scale, a log link also spreads effects proportionally
+            to ``mu``.
 
         Returns
         -------
@@ -495,9 +737,9 @@ class RVFLGLMBase(BaseEstimator):
             ``names``, ``kinds``, ``references``, ``effects``,
             ``covariate_values``.
         """
-        return local_effects(*self._explainer(), self._validated_inputs(X), self._effect_plan(feature_names))
+        return local_effects(*self._explainer(scale), self._validated_inputs(X), self._effect_plan(feature_names))
 
-    def summary(self, X, feature_names=None, confidence_level=0.95):
+    def summary(self, X, feature_names=None, confidence_level=0.95, scale="mean", covariance="sandwich"):
         """Average local effects with delta-method standard errors.
 
         See :func:`rvflglm.explain.summarize_effects`. ``std_across_policies``
@@ -511,16 +753,24 @@ class RVFLGLMBase(BaseEstimator):
             Rows over which effects are averaged (a few thousand suffice).
         feature_names : sequence of str, optional
         confidence_level : float, default=0.95
+        scale : {"mean", "link"}, default="mean"
+            Effects on ``mu`` or on the linear predictor ``eta``.
+        covariance : {"sandwich", "posterior"}, default="sandwich"
+            Robust sandwich covariance (frequentist) or Laplace posterior
+            covariance (Bayesian: the interval is then a credible interval).
 
         Returns
         -------
         dict of str to np.ndarray
             Wrap with ``pandas.DataFrame(...)`` for display.
         """
-        return summarize_effects(*self._explainer(), self._validated_inputs(X), self._effect_plan(feature_names),
-                                 self.coefficient_covariance_, confidence_level)
+        if covariance not in ("sandwich", "posterior"):
+            raise ValueError("covariance must be 'sandwich' or 'posterior'.")
+        coefficient_covariance = self.coefficient_covariance_ if covariance == "sandwich" else self.posterior_covariance_
+        return summarize_effects(*self._explainer(scale), self._validated_inputs(X), self._effect_plan(feature_names),
+                                 coefficient_covariance, confidence_level)
 
-    def integrated_gradients(self, X, baseline=None, n_quadrature_nodes=64):
+    def integrated_gradients(self, X, baseline=None, n_quadrature_nodes=64, scale="mean"):
         """Integrated Gradients attributions summing to ``mu(x) - mu(baseline)``.
 
         Parameters
@@ -529,20 +779,22 @@ class RVFLGLMBase(BaseEstimator):
         baseline : array-like of shape (n_features,), optional
             Defaults to ``baseline_`` (training mean).
         n_quadrature_nodes : int, default=64
+        scale : {"mean", "link"}, default="mean"
+            Attribute ``mu(x) - mu(baseline)`` or ``eta(x) - eta(baseline)``.
 
         Returns
         -------
         attributions : np.ndarray of shape (n_samples, n_features)
         completeness_gap : np.ndarray of shape (n_samples,)
         """
-        return integrated_gradients(*self._explainer(), self._validated_inputs(X),
+        return integrated_gradients(*self._explainer(scale), self._validated_inputs(X),
                                     self.baseline_ if baseline is None else np.asarray(baseline, float),
                                     n_quadrature_nodes)
 
     # ------------------------------------------------------------------ #
     # Plots (matplotlib imported lazily)
     # ------------------------------------------------------------------ #
-    def plot_importance(self, X, feature_names=None, top_k=None, ax=None):
+    def plot_importance(self, X, feature_names=None, top_k=None, ax=None, scale="mean"):
         """Bar chart of mean |local effect| (per +1 sd or per switch), ranked.
 
         Parameters
@@ -551,6 +803,8 @@ class RVFLGLMBase(BaseEstimator):
         feature_names : sequence of str, optional
         top_k : int, optional
         ax : matplotlib.axes.Axes, optional
+        scale : {"mean", "link"}, default="mean"
+            Effects on ``mu`` or on the linear predictor ``eta``.
 
         Returns
         -------
@@ -558,13 +812,13 @@ class RVFLGLMBase(BaseEstimator):
         """
         import matplotlib.pyplot as plt
 
-        effects_table = self.local_effects(X, feature_names)
+        effects_table = self.local_effects(X, feature_names, scale)
         mean_abs_effect = np.abs(effects_table["effects"]).mean(axis=0)
         shown = np.argsort(-mean_abs_effect)[:top_k][::-1]
         labels = [_effect_label(effects_table, column) for column in shown]
         ax = ax or plt.subplots(figsize=(7, 0.3 * len(shown) + 1.5))[1]
         ax.barh(labels, mean_abs_effect[shown], color="#257de0")
-        ax.set_xlabel(r"mean |local effect| on $\mu$")
+        ax.set_xlabel(r"mean |local effect| on $\mu$" if scale == "mean" else r"mean |local effect| on $\eta$")
         ax.set_title(f"{type(self).__name__}: feature importance")
         return ax
 
@@ -608,7 +862,7 @@ class RVFLGLMBase(BaseEstimator):
         return ax
 
     def plot_sensitivity_distribution(self, X, feature_names=None, top_k=20, order_by="heterogeneity",
-                                      max_points=2000, seed=0, ax=None):
+                                      max_points=2000, seed=0, ax=None, scale="mean"):
         """Distribution of per-policy local effects, coloured by covariate value.
 
         One row per feature (or one-hot level), one dot per policy. A wide,
@@ -627,6 +881,9 @@ class RVFLGLMBase(BaseEstimator):
         seed : int, default=0
             Seed for subsampling and vertical jitter.
         ax : matplotlib.axes.Axes, optional
+        scale : {"mean", "link"}, default="mean"
+            Effects on ``mu`` or on the linear predictor ``eta``; on the link
+            scale, spread across policies reflects interactions only.
 
         Returns
         -------
@@ -637,7 +894,7 @@ class RVFLGLMBase(BaseEstimator):
 
         if order_by not in ("heterogeneity", "importance"):
             raise ValueError("order_by must be 'heterogeneity' or 'importance'.")
-        effects_table = self.local_effects(X, feature_names)
+        effects_table = self.local_effects(X, feature_names, scale)
         effects, covariate_values = effects_table["effects"], effects_table["covariate_values"]
         ranking_score = effects.std(axis=0) if order_by == "heterogeneity" else np.abs(effects).mean(axis=0)
         shown_columns = np.argsort(-ranking_score)[:top_k]
@@ -654,7 +911,7 @@ class RVFLGLMBase(BaseEstimator):
         ax.set_yticks(range(len(shown_columns)), [_effect_label(effects_table, column) for column in shown_columns])
         ax.invert_yaxis()
         ax.axvline(0.0, color="grey", lw=0.8)
-        ax.set_xlabel(r"local effect on $\mu$")
+        ax.set_xlabel(r"local effect on $\mu$" if scale == "mean" else r"local effect on $\eta$ (link scale)")
         ax.set_title(f"Per-policy local effects (ranked by {order_by})")
         colorbar = plt.colorbar(scatter, ax=ax, pad=0.01)
         colorbar.set_ticks([0, 1], labels=["low / absent", "high / present"])

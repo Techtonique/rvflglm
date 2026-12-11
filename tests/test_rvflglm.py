@@ -285,3 +285,86 @@ def test_positive_heavy_tailed_families_fit():
     for model in (RVFLInverseGaussianRegressor(**FAST), RVFLTweedieRegressor(power=2.5, **FAST)):
         model.fit(INPUTS, severities)
         assert model.converged_ and model.score(INPUTS, severities) > 0
+
+
+# ---------------------------------------------------------------------- #
+# Bayesian layer: evidence, Laplace posterior, predictive draws, link scale
+# ---------------------------------------------------------------------- #
+from sklearn.linear_model import BayesianRidge  # noqa: E402
+
+
+def test_gaussian_evidence_matches_bayesian_ridge():
+    response = np.sin(2 * INPUTS[:, 0]) + 0.5 * INPUTS[:, 1] * INPUTS[:, 2] + rng.normal(0, 0.5, N_SAMPLES)
+    model = RVFLGaussianRegressor(n_hidden=60, alpha="evidence", weight_scale=2.0).fit(INPUTS, response)
+    design = np.asarray(model._design(INPUTS), float)[:, :-1]
+    reference = BayesianRidge(max_iter=1000, tol=1e-10).fit(design, response)
+    assert model.dispersion_ == pytest.approx(1 / reference.alpha_, rel=5e-3)
+    assert model.prior_precision_ == pytest.approx(reference.lambda_, rel=1e-2)
+    np.testing.assert_allclose(model.coef_, reference.coef_, atol=5e-3)
+
+
+def test_credible_intervals_cover_a_well_specified_truth():
+    covered = []
+    for repetition in range(6):
+        generator = np.random.default_rng(repetition)
+        inputs, test_inputs = generator.normal(size=(8000, 4)), generator.normal(size=(1000, 4))
+        settings = dict(n_hidden=30, weight_scale=2.0, max_inputs_per_unit=2, seed=3)
+        template = RVFLPoissonRegressor(alpha=1.0, compute_covariance=False, **settings).fit(inputs, np.ones(8000))
+        true_coefficients = generator.normal(0, 0.15, len(template.coefficients_))
+        true_coefficients[-1] = -1.0
+        true_mean = lambda rows: np.exp(np.asarray(template._design(rows), float) @ true_coefficients)
+        response = generator.poisson(true_mean(inputs)).astype(float)
+        model = RVFLPoissonRegressor(alpha="evidence", **settings).fit(inputs, response)
+        lower, upper = model.predict_interval(test_inputs, 0.95)
+        covered.append(np.mean((true_mean(test_inputs) >= lower) & (true_mean(test_inputs) <= upper)))
+    assert 0.88 < np.mean(covered) < 0.99
+
+
+def test_evidence_options_and_attributes():
+    model = fitted_poisson(alpha="evidence", prior_blocks="direct_hidden")
+    assert set(model.alpha_) == {"direct", "hidden"} and set(model.prior_precision_) == {"direct", "hidden"}
+    assert model.evidence_history_[-1]["log_evidence"] >= model.evidence_history_[0]["log_evidence"]
+    assert model.dispersion_ == 1.0 and 0 < model.effective_degrees_of_freedom_ < len(model.coefficients_)
+    assert fitted_poisson(dispersion="pearson").dispersion_ > 0
+    assert RVFLLogisticClassifier(alpha="evidence", **FAST).fit(INPUTS, CLAIM_COUNTS > 0).converged_
+    for settings in (dict(alpha="evidence", solver="adam"), dict(dispersion=-1.0), dict(prior_blocks="layers")):
+        with pytest.raises(ValueError):
+            fitted_poisson(**settings)
+
+
+@pytest.mark.parametrize("family, mean, weight, dispersion", [
+    (gaussian_family(), 2.0, 2.0, 0.5), (poisson_family(), 1.5, 2.0, 1.0), (poisson_family(), 1.5, 1.0, 2.0),
+    (gamma_family(), 3.0, 2.0, 0.5), (inverse_gaussian_family(), 2.0, 1.0, 0.3), (tweedie_family(1.5), 2.0, 1.0, 1.5),
+    (binomial_family(), 0.3, 1.0, 1.0)], ids=lambda case: getattr(case, "name", ""))
+def test_family_sampling_moments(family, mean, weight, dispersion):
+    draws = family.sample(np.full(400_000, mean), dispersion, weight, np.random.default_rng(0))
+    expected_variance = family.variance(mean) * (1.0 if family.name == "binomial" else dispersion / weight)
+    assert draws.mean() == pytest.approx(mean, rel=0.01)
+    assert draws.var() == pytest.approx(expected_variance, rel=0.03)
+
+
+def test_posterior_predictive_and_intervals():
+    model = fitted_poisson(alpha="evidence")
+    draws = model.sample_posterior_predictive(INPUTS[:50], n_samples=4000, sample_weight=EXPOSURE[:50], seed=0)
+    assert draws.shape == (4000, 50)
+    np.testing.assert_allclose(draws.mean(axis=0), model.predict(INPUTS[:50]), rtol=0.15)
+    mean_lower, mean_upper = model.predict_interval(INPUTS[:50])
+    observation_lower, observation_upper = model.predict_interval(INPUTS[:50], kind="observation", seed=0)
+    prediction = model.predict(INPUTS[:50])
+    assert np.all((mean_lower < prediction) & (prediction < mean_upper))
+    assert np.all(observation_upper - observation_lower >= mean_upper - mean_lower)
+    assert set(model.summary(INPUTS[:200], covariance="posterior")) >= {"standard_error", "ci_lower"}
+    with pytest.raises(ValueError):
+        model.predict_interval(INPUTS[:5], level=1.5)
+
+
+def test_link_scale_effects():
+    model = fitted_poisson()
+    mean_effects = model.local_effects(INPUTS[:30])["effects"]
+    link_effects = model.local_effects(INPUTS[:30], scale="link")["effects"]
+    np.testing.assert_allclose(link_effects, mean_effects / model.predict(INPUTS[:30])[:, None], rtol=1e-3, atol=1e-6)
+    gaussian = RVFLGaussianRegressor(**FAST).fit(INPUTS, CLAIM_RATE)
+    np.testing.assert_allclose(gaussian.local_effects(INPUTS[:30], scale="link")["effects"],
+                               gaussian.local_effects(INPUTS[:30])["effects"], rtol=1e-6)
+    _, completeness_gap = model.integrated_gradients(INPUTS[:20], scale="link")
+    assert np.max(np.abs(completeness_gap)) < 1e-4

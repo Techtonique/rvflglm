@@ -46,7 +46,8 @@ model.predict(X_test)                                    # expected claim rate (
 model.score(X_test, claim_rate_test, exposure_test)      # deviance D² (not R²)
 
 model.summary(X_test[:5000])                  # average effects, delta-method SE / p / CI, heterogeneity
-model.local_effects(X_test[:5000])            # per-policy, discrete-aware effects
+model.local_effects(X_test[:5000])            # per-policy, discrete-aware effects on mu
+model.local_effects(X_test[:5000], scale="link")   # ... on eta: spread = interactions only
 attributions, gap = model.integrated_gradients(X_test[:10])   # gap ≈ 0 (completeness)
 model.plot_sensitivity_distribution(X_test[:5000])
 model.plot_waterfall(X_test.iloc[0])
@@ -71,6 +72,35 @@ Estimators are scikit-learn `BaseEstimator`s (`clone`, `Pipeline`, `GridSearchCV
 - `std_across_policies`: how much the effect *varies* between policies — heterogeneity, not uncertainty.
 
 On 100 simulated datasets with a known truth, 95% intervals covered the true average effect 86–97% of the time (z-score spread 0.94–1.16); the lowest coverage was for a strongly nonlinear effect, where the ridge penalty and the random basis bias the estimate. The standard errors are **conditional on the random hidden layer, the hyperparameters and the rows averaged over**, and ignore dependence between policies. For pricing decisions, add a bootstrap over refits (and hidden-layer seeds).
+
+## Bayesian layer
+
+The ridge penalty is a Gaussian prior, `beta ~ N(0, lambda⁻¹ I)` with `lambda = 2 alpha sum(w) / phi` (bias flat, `phi` the dispersion). At the fitted coefficients, the Newton solver already holds the penalised Fisher information `H`, so the Laplace approximation of the posterior, `N(beta_hat, phi H⁻¹)`, costs nothing extra.
+
+```python
+model = RVFLGammaRegressor(alpha="evidence", prior_blocks="direct_hidden")   # prior precisions by evidence
+model.fit(X, severity, sample_weight=claim_counts)
+model.alpha_, model.dispersion_, model.effective_degrees_of_freedom_, model.log_evidence_
+
+model.predict_interval(X_new, 0.95)                                   # credible interval for mu(x)
+model.predict_interval(X_new, 0.90, kind="observation", sample_weight=claim_counts_new)  # predictive, for y
+model.sample_posterior_predictive(X_new, n_samples=1000)              # draws of y: parameters + family noise
+model.summary(X_new[:5000], covariance="posterior")                   # credible intervals for average effects
+```
+
+- **Evidence.** `alpha="evidence"` maximises the Laplace approximation of the marginal likelihood with MacKay's fixed-point updates, alternated with the dispersion estimate; one precision for all coefficients, or one each for the direct-link and hidden blocks. For the Gaussian family this reproduces scikit-learn's `BayesianRidge` on the same features (checked in the tests).
+- **Dispersion.** `"auto"`: 1 for Poisson and binomial, Pearson otherwise (`sum w (y - mu)² / V(mu) / (n - edf)`, with `edf = tr(F H⁻¹)`); `"pearson"` estimates it for every family; a number fixes it. Poisson draws with `phi > 1` use the gamma–Poisson mixture with the same mean and variance.
+- **Coverage** (`benchmarks/bayesian_coverage.py`):
+
+| Setting | Interval | Nominal | Empirical |
+|---|---|---|---|
+| Well-specified Poisson (truth: RVFL-GLM, coefficients from the prior), 30 datasets | credible, true `mu` | 95% | 95.0% |
+| Well-specified Gamma, 30 datasets | credible, true `mu` | 95% | 95.8% |
+| Motor simulator, frequency, nonlinearity 0.5 | credible, true `mu` | 95% | 90.6% (84.4% youngest decile, 81.2% riskiest decile) |
+| Motor simulator, severity (1% large claims) | credible, true `mu` | 95% | 82.9% |
+| Motor simulator, severity | predictive, observed `y` | 90% | 97.6% |
+
+When the model is right the Laplace posterior is calibrated; under misspecification it is not, in both directions: credible intervals miss where the fitted shape is wrong, and a heavy-tail mixture inflates the Pearson dispersion so predictive intervals for typical claims are too wide. These intervals are conditional on the random hidden layer and the architecture.
 
 ## Discrete variables
 
@@ -110,14 +140,14 @@ Within those limits: the paper's dense RVFL-GLM tracks the plain GLM; the sparse
 ## Layout
 
 ```
-rvflglm/families.py   Poisson / Gamma / Tweedie: losses, deviances, score and Fisher weight
+rvflglm/families.py   families (link, variance, deviance, score, Fisher weight, sampling)
 rvflglm/optim.py      Newton (Fisher scoring, float64) and Adam (lax.scan) solvers
-rvflglm/base.py       RVFLGLMRegressor: fit / predict / score / explain / plot
+rvflglm/base.py       fit / predict / score, evidence and Laplace posterior, intervals, explain, plot
 rvflglm/glms.py       concrete heads + combined_pure_premium
 rvflglm/explain.py    sensitivities, IG, fit-time effect plan, local effects, delta-method summary
 rvflglm/datasets.py   realistic motor portfolio simulator with a nonlinearity knob
 examples/             frequency × severity vs Tweedie on freMTPL2 (synthetic fallback offline)
-benchmarks/           sklearn GLM / binned / spline GLM / HGB comparisons, nonlinearity sweep
+benchmarks/           model comparisons, nonlinearity sweep, Bayesian interval coverage
 tests/                pytest suite
 ```
 

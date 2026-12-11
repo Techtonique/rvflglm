@@ -148,6 +148,52 @@ class Family:
         variance = self.variance(mu)
         return (mu - y) * mu_derivative / variance, mu_derivative**2 / variance
 
+    # ------------------------------------------------------------ sampling
+    def sample(self, mu, dispersion, sample_weight, random_generator):
+        """Draw responses with mean ``mu`` and variance ``dispersion * V(mu) / weight``.
+
+        Parameters
+        ----------
+        mu : np.ndarray
+            Means (any shape).
+        dispersion : float
+            Dispersion ``phi``. For the Poisson family, ``phi > 1`` draws from
+            the gamma–Poisson (negative binomial) mixture with the same
+            mean and variance; ``phi <= 1`` draws plain Poisson counts.
+        sample_weight : np.ndarray
+            Weights broadcastable to ``mu`` (exposure, claim counts). The
+            Poisson response is a rate (count / exposure); the binomial family
+            draws Bernoulli outcomes and ignores weights.
+        random_generator : np.random.Generator
+
+        Returns
+        -------
+        np.ndarray
+            Draws with the shape of ``mu``.
+        """
+        mu = np.asarray(mu, dtype=np.float64)
+        weight = np.broadcast_to(np.asarray(sample_weight, dtype=np.float64), mu.shape)
+        scaled_dispersion = dispersion / weight
+        if self.name == "binomial":
+            return random_generator.binomial(1, np.clip(mu, 0.0, 1.0)).astype(np.float64)
+        if self.name == "gaussian":
+            return random_generator.normal(mu, np.sqrt(scaled_dispersion))
+        if self.name == "poisson":
+            expected_counts = mu * weight
+            if dispersion > 1.0 + 1e-8:
+                expected_counts = random_generator.gamma(expected_counts / (dispersion - 1.0), dispersion - 1.0)
+            return random_generator.poisson(expected_counts) / weight
+        if self.name == "gamma":
+            return random_generator.gamma(1.0 / scaled_dispersion, mu * scaled_dispersion)
+        if self.name == "inverse_gaussian":
+            return random_generator.wald(mu, 1.0 / scaled_dispersion)
+        power = self.power  # compound Poisson–Gamma, 1 < power < 2
+        if not 1.0 < power < 2.0:
+            raise NotImplementedError(f"Sampling is implemented for Tweedie powers in (1, 2), got {power}.")
+        claim_counts = random_generator.poisson(mu ** (2.0 - power) / (scaled_dispersion * (2.0 - power)))
+        gamma_scale = scaled_dispersion * (power - 1.0) * mu ** (power - 1.0)
+        return random_generator.gamma(claim_counts * (2.0 - power) / (power - 1.0), gamma_scale)
+
     # ------------------------------------------------------------- support
     def check_response(self, y):
         """Raise ``ValueError`` if ``y`` is outside the family's support."""
