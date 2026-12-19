@@ -1,5 +1,8 @@
 # rvflglm
 
+![PyPI](https://img.shields.io/pypi/v/rvflglm)[![PyPI - License](https://img.shields.io/pypi/l/rvflglm)](https://github.com/thierrymoudiki/rvflglm/blob/master/LICENSE)[![Downloads](https://pepy.tech/badge/rvflglm)](https://pepy.tech/project/rvflglm) [![Documentation](https://img.shields.io/badge/documentation-is_here-green)](https://techtonique.github.io/rvflglm/)
+
+
 Interpretable nonlinear GLMs: a **fixed random hidden layer** (Random Vector Functional Link) feeding a **penalised GLM head**, written in JAX, with exact autodiff explanations. Built with insurance pricing in mind, usable on any tabular regression or binary classification task.
 
 ```
