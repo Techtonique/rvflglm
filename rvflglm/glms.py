@@ -30,7 +30,6 @@ class RVFLGaussianRegressor(RVFLGLMRegressor):
         return gaussian_family()
 
 
-
 class RVFLPoissonRegressor(RVFLGLMRegressor):
     """Poisson RVFL-GLM for claim frequency.
 
@@ -137,10 +136,21 @@ class RVFLTweedieRegressor(RVFLGLMRegressor):
         seed=42,
     ):
         super().__init__(
-            n_hidden=n_hidden, alpha=alpha, activation=activation, direct_link=direct_link,
-            scale_inputs=scale_inputs, solver=solver, tol=tol, max_iter=max_iter, n_steps=n_steps,
-            learning_rate=learning_rate, hidden_inputs=hidden_inputs, max_inputs_per_unit=max_inputs_per_unit,
-            weight_scale=weight_scale, feature_groups=feature_groups, compute_covariance=compute_covariance,
+            n_hidden=n_hidden,
+            alpha=alpha,
+            activation=activation,
+            direct_link=direct_link,
+            scale_inputs=scale_inputs,
+            solver=solver,
+            tol=tol,
+            max_iter=max_iter,
+            n_steps=n_steps,
+            learning_rate=learning_rate,
+            hidden_inputs=hidden_inputs,
+            max_inputs_per_unit=max_inputs_per_unit,
+            weight_scale=weight_scale,
+            feature_groups=feature_groups,
+            compute_covariance=compute_covariance,
             seed=seed,
         )
         self.power = power

@@ -96,7 +96,11 @@ class Family:
         """Variance function ``V(mu)``."""
         if self.name == "binomial":
             return mu * (1.0 - mu)
-        return mu**self.power if self.power != 0 else _array_namespace(mu).ones_like(mu)
+        return (
+            mu**self.power
+            if self.power != 0
+            else _array_namespace(mu).ones_like(mu)
+        )
 
     # ------------------------------------------------------------ deviance
     def unit_deviance(self, y, mu):
@@ -113,9 +117,14 @@ class Family:
         """
         xp = _array_namespace(y, mu)
         if self.name == "binomial":
-            epsilon = float(np.finfo(np.asarray(mu).dtype if xp is np else np.float32).eps)
+            epsilon = float(
+                np.finfo(np.asarray(mu).dtype if xp is np else np.float32).eps
+            )
             mu = xp.clip(mu, epsilon, 1.0 - epsilon)
-            return 2.0 * (_y_log_ratio(y, y, mu, xp) + _y_log_ratio(1.0 - y, 1.0 - y, 1.0 - mu, xp))
+            return 2.0 * (
+                _y_log_ratio(y, y, mu, xp)
+                + _y_log_ratio(1.0 - y, 1.0 - y, 1.0 - mu, xp)
+            )
         power = self.power
         if power == 0:
             return (y - mu) ** 2
@@ -124,8 +133,14 @@ class Family:
         if power == 2:
             return 2.0 * (-xp.log(y / mu) + (y - mu) / mu)
         one_minus_p, two_minus_p = 1.0 - power, 2.0 - power
-        saturated_term = xp.maximum(y, 0.0) ** two_minus_p / (one_minus_p * two_minus_p)
-        return 2.0 * (saturated_term - y * mu**one_minus_p / one_minus_p + mu**two_minus_p / two_minus_p)
+        saturated_term = xp.maximum(y, 0.0) ** two_minus_p / (
+            one_minus_p * two_minus_p
+        )
+        return 2.0 * (
+            saturated_term
+            - y * mu**one_minus_p / one_minus_p
+            + mu**two_minus_p / two_minus_p
+        )
 
     def negative_log_likelihood(self, y, mu):
         """Training loss: half the unit deviance (NLL up to terms free of ``mu``)."""
@@ -172,27 +187,41 @@ class Family:
             Draws with the shape of ``mu``.
         """
         mu = np.asarray(mu, dtype=np.float64)
-        weight = np.broadcast_to(np.asarray(sample_weight, dtype=np.float64), mu.shape)
+        weight = np.broadcast_to(
+            np.asarray(sample_weight, dtype=np.float64), mu.shape
+        )
         scaled_dispersion = dispersion / weight
         if self.name == "binomial":
-            return random_generator.binomial(1, np.clip(mu, 0.0, 1.0)).astype(np.float64)
+            return random_generator.binomial(1, np.clip(mu, 0.0, 1.0)).astype(
+                np.float64
+            )
         if self.name == "gaussian":
             return random_generator.normal(mu, np.sqrt(scaled_dispersion))
         if self.name == "poisson":
             expected_counts = mu * weight
             if dispersion > 1.0 + 1e-8:
-                expected_counts = random_generator.gamma(expected_counts / (dispersion - 1.0), dispersion - 1.0)
+                expected_counts = random_generator.gamma(
+                    expected_counts / (dispersion - 1.0), dispersion - 1.0
+                )
             return random_generator.poisson(expected_counts) / weight
         if self.name == "gamma":
-            return random_generator.gamma(1.0 / scaled_dispersion, mu * scaled_dispersion)
+            return random_generator.gamma(
+                1.0 / scaled_dispersion, mu * scaled_dispersion
+            )
         if self.name == "inverse_gaussian":
             return random_generator.wald(mu, 1.0 / scaled_dispersion)
         power = self.power  # compound Poisson–Gamma, 1 < power < 2
         if not 1.0 < power < 2.0:
-            raise NotImplementedError(f"Sampling is implemented for Tweedie powers in (1, 2), got {power}.")
-        claim_counts = random_generator.poisson(mu ** (2.0 - power) / (scaled_dispersion * (2.0 - power)))
+            raise NotImplementedError(
+                f"Sampling is implemented for Tweedie powers in (1, 2), got {power}."
+            )
+        claim_counts = random_generator.poisson(
+            mu ** (2.0 - power) / (scaled_dispersion * (2.0 - power))
+        )
         gamma_scale = scaled_dispersion * (power - 1.0) * mu ** (power - 1.0)
-        return random_generator.gamma(claim_counts * (2.0 - power) / (power - 1.0), gamma_scale)
+        return random_generator.gamma(
+            claim_counts * (2.0 - power) / (power - 1.0), gamma_scale
+        )
 
     # ------------------------------------------------------------- support
     def check_response(self, y):
@@ -201,11 +230,17 @@ class Family:
             raise ValueError("The response contains NaN or infinite values.")
         if self.name == "binomial":
             if np.any((y < 0) | (y > 1)):
-                raise ValueError("The binomial family requires a response in [0, 1].")
+                raise ValueError(
+                    "The binomial family requires a response in [0, 1]."
+                )
         elif self.power is not None and self.power >= 2 and np.any(y <= 0):
-            raise ValueError(f"The {self.name} family requires a strictly positive response.")
+            raise ValueError(
+                f"The {self.name} family requires a strictly positive response."
+            )
         elif self.power is not None and 0 < self.power < 2 and np.any(y < 0):
-            raise ValueError(f"The {self.name} family requires a non-negative response.")
+            raise ValueError(
+                f"The {self.name} family requires a non-negative response."
+            )
 
     def initial_linear_predictor(self, y, sample_weight):
         """``g`` of the weighted mean response: the null model's linear predictor."""
@@ -262,5 +297,13 @@ def tweedie_family(power: float = 1.5) -> Family:
     """
     if not power >= 1.0:
         raise ValueError(f"Tweedie power must be >= 1, got {power}.")
-    named = {1.0: poisson_family, 2.0: gamma_family, 3.0: inverse_gaussian_family}
-    return named[float(power)]() if float(power) in named else Family("tweedie", float(power), "log")
+    named = {
+        1.0: poisson_family,
+        2.0: gamma_family,
+        3.0: inverse_gaussian_family,
+    }
+    return (
+        named[float(power)]()
+        if float(power) in named
+        else Family("tweedie", float(power), "log")
+    )
