@@ -1,7 +1,7 @@
 # rvflglm
 
 [![PyPI](https://img.shields.io/pypi/v/rvflglm)](https://pypi.org/project/rvflglm/)
-[![PyPI - License](https://img.shields.io/pypi/l/rvflglm)](https://github.com/thierrymoudiki/rvflglm/blob/main/LICENSE)
+[![PyPI - License](https://img.shields.io/pypi/l/rvflglm)](https://github.com/Techtonique/rvflglm/blob/main/LICENSE)
 [![Downloads](https://pepy.tech/badge/rvflglm)](https://pepy.tech/project/rvflglm)
 [![Documentation](https://img.shields.io/badge/documentation-is_here-green)](https://Techtonique.github.io/rvflglm/)
 
