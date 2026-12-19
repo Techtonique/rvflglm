@@ -26,10 +26,25 @@ The classifier follows scikit-learn conventions: `classes_`, `predict_proba`, `p
 
 ## Install
 
+### After cloning
+
 ```bash
-pip install -e .              # jax, numpy, scipy, scikit-learn, pandas
-pip install -e ".[plot]"      # + matplotlib
-pip install -e ".[test]"      # + pytest; then: pytest -q
+pip install uv
+uv venv venv 
+source venv/bin/activate
+uv pip install -e .
+```
+
+### From GitHub
+
+```bash
+pip install git+https://github.com/Techtonique/rvflglm.git
+```
+
+### From PyPI
+
+```bash
+pip install rvflglm
 ```
 
 GPU: install a CUDA build of JAX and use `solver="adam"`.
